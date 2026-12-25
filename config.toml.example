@@ -9,7 +9,9 @@ port = 8080
 
 [auth]
 # Authentication mode: "none", "basic", or "oidc"
-# - none: No authentication required (development only)
+# - none: No authentication required (development only). This also leaves
+#   the admin API open, including /api/agents and agent revocation; host
+#   endpoints (/api/agent/*) still need host tokens.
 # - basic: HTTP Basic Auth with username/password
 # - oidc: OpenID Connect with SSO provider (uses PKCE)
 mode = "basic"
@@ -88,15 +90,18 @@ expiry = "24h"
 # ============================================================================
 
 [bootstrap]
-# Token expiry in hours (how long bootstrap tokens remain valid)
+# Token expiry in hours (how long bootstrap tokens remain valid), 1 to 24
 # Tokens can be reused within this window to deploy multiple servers
 token_expiry_hours = 1
 
 # Maximum bootstrap tokens that can be generated per hour per user
-# Prevents abuse/token generation spam
+# Prevents abuse/token generation spam. Above the limit the dashboard shows
+# "Token limit reached" (HTTP 429). Counted in memory per server process:
+# a restart resets the counters.
 max_tokens_per_hour = 10
 
-# Require HTTPS for bootstrap endpoints in production
+# Require HTTPS for bootstrap endpoints in production: token creation refuses
+# a tracker URL that does not start with https://.
 # Set to false for local development/testing only
 enable_https_only = false
 
@@ -168,3 +173,105 @@ api_cache_seconds = 3600
 # Recommended: Set via environment variable GITHUB_API_TOKEN
 # Alternative: Specify here (not recommended for security)
 api_token = ""
+
+# Base URLs for GitHub. Change only for a mirror or a test double.
+# They must start with https:// (plain http only with the environment variable
+# OPKSSH_ALLOW_INSECURE_URLS=1, meant for tests); other values are logged and
+# replaced by the defaults.
+# api_base: REST API used to list releases and their SHA-256 digests
+# download_base: release binaries are fetched from
+#   <download_base>/<repo>/releases/download/v<version>/opkssh-linux-<arch>
+# raw_base: the tag-pinned install-linux.sh is fetched from
+#   <raw_base>/<repo>/v<version>/scripts/install-linux.sh
+api_base = "https://api.github.com"
+download_base = "https://github.com"
+raw_base = "https://raw.githubusercontent.com"
+
+# ============================================================================
+# AUTO-UPDATE POLICY
+# Which opkssh version hosts with the auto-update agent should run
+# ============================================================================
+
+[auto_update]
+# latest: newest GitHub release that is at least min_release_age_days old
+# pinned: exactly pinned_version. Hosts are never updated past it, and
+#         hosts that run a newer version are DOWNGRADED to it.
+# paused: no updates; agents only check in
+# An invalid value is logged as an error and replaced by "paused": no host
+# is updated until it is fixed. Without the key the policy is "latest".
+policy = "latest"
+
+# Version for policy = "pinned", e.g. "0.21.0" or "v0.21.0"
+pinned_version = ""
+
+# Wait this many days after a release is published before rolling it out
+min_release_age_days = 3
+
+# ============================================================================
+# AUTO-UPDATE AGENT
+# ============================================================================
+
+[agent]
+# Default daily run time on hosts (24h HH:MM, host local time).
+# Invalid values are logged and replaced by "03:00".
+default_schedule = "03:00"
+
+# Pre-tick "Set up auto-update" in the bootstrap dialog; also the default for
+# non-interactive bootstrap runs. Without this key the default is false, so a
+# config.toml from before the agent existed keeps working as it did. New
+# installs that copy this file get the agent.
+enable_by_default = true
+
+# Mark an agent as stale when it has not checked in for this many days
+stale_after_days = 3
+
+# Requests per hour and agent token to /api/agent/* (HTTP 429 above).
+# Counted in memory per server process: restarts reset the counters.
+max_requests_per_hour = 30
+
+# ============================================================================
+# RATE LIMITS
+# ============================================================================
+
+[rate_limit]
+# Requests per hour and bootstrap token to /api/agent/* (HTTP 429 above).
+# One bootstrap token deploys many hosts within its lifetime. A bootstrap run
+# makes about 3 requests (record, target, report), so 300 allows roughly 100
+# hosts per hour and token.
+# Counted per token, not per client address, so it also works behind a
+# reverse proxy. In memory per server process: restarts reset the counters.
+bootstrap_requests_per_hour = 300
+
+# ============================================================================
+# NOTIFICATIONS
+# ============================================================================
+
+[notify.gotify]
+# Push notifications to a Gotify server (https://gotify.net). Off by default.
+enabled = false
+# Base URL of the Gotify server; must be https://.
+url = "https://gotify.example.com"
+# Application token from Gotify (Apps -> Create Application). Better kept out
+# of this file: the environment variable OPKSSH_GOTIFY_TOKEN wins over it.
+app_token = ""
+# Events to send:
+#   failed              a host reports status "failed" (bootstrap or agent)
+#   rolled_back         an agent update failed and was rolled back
+#   stale               an agent has not checked in for agent.stale_after_days
+#   new_release         a newer opkssh release is on GitHub
+#   agent_reregistered  a host's agent was replaced or re-registered
+#   agent_registered    a host with a deployment record got its first agent
+events = ["failed", "rolled_back", "stale", "new_release", "agent_reregistered",
+          "agent_registered"]
+# The same event for the same host is sent at most once per this many
+# minutes (0: every time). Kept in memory; a restart resets it.
+cooldown_minutes = 360
+
+[notify.gotify.priority]
+# Gotify message priority per event (0-10); missing keys use these defaults
+failed = 8
+rolled_back = 8
+stale = 5
+new_release = 3
+agent_reregistered = 4
+agent_registered = 4
