@@ -20,7 +20,7 @@ This deployment tracker depends on two awesome open-source projects:
 
 ### 🔐 opkssh - OpenPubkey SSH
 
-[**opkssh**](https://github.com/openpubkey/opkssh) is a SSH authentication system that eliminates the need for traditional SSH keys by leveraging OpenID Connect (OIDC) for authentication. Instead of managing SSH key pairs, users authenticate with their existing OIDC provider (like Google, Microsoft, or self-hosted solutions), and opkssh automatically generates cryptographic proofs that authorize SSH access.
+[**opkssh**](https://github.com/openpubkey/opkssh) is an SSH authentication system based on OpenID Connect (OIDC). It replaces traditional SSH keys. Users authenticate with their existing OIDC provider, such as Google, Microsoft or a self-hosted one. opkssh then generates cryptographic proofs that authorize SSH access.
 
 **Why opkssh?**
 - ✅ **No SSH key management** - No more lost keys, key rotation headaches, or distributing public keys
@@ -67,10 +67,14 @@ The result? Secure, modern SSH authentication without the hassle of key manageme
   - [Deployment Management](#deployment-management)
   - [SSH Config Generator](#ssh-config-generator)
   - [API Documentation](#api-documentation)
+- [Automatic Updates](#automatic-updates)
+- [HTTPS Behind a Reverse Proxy](#https-behind-a-reverse-proxy)
 - [Client Scripts Usage](#client-scripts-usage)
 - [Configuration](#configuration)
+  - [Gotify Notifications](#gotify-notifications)
 - [OIDC Authentication Setup](#oidc-authentication-setup)
 - [Upgrading from Previous Versions](#upgrading-from-previous-versions)
+  - [Upgrading from 0.9 to 0.10](#upgrading-from-09-to-010)
 - [API Endpoints](#api-endpoints)
 - [Troubleshooting](#troubleshooting)
 
@@ -169,6 +173,22 @@ docker-compose pull
 docker-compose up -d
 ```
 
+**Backup and restore:** back up the whole `data` directory as one unit.
+`agent_tokens.json`, `deployments.json`, `release_pins.json` and
+`encryption.key` belong together. Agents accept a restore that misses at most
+one of their check-ins. Hosts whose agent is still rejected after a restore
+need a revoke in the dashboard and a new bootstrap run, in that order.
+
+Stop the tracker for a consistent copy:
+
+```bash
+docker-compose down
+tar czf tracker-backup-$(date +%F).tar.gz data config.toml
+docker-compose up -d
+```
+
+The archive contains `encryption.key` and, in basic mode, the admin password. Store it like a secret.
+
 ---
 
 ## Web Dashboard
@@ -177,11 +197,9 @@ The opkssh Deployment Tracker provides a comprehensive web-based dashboard for m
 
 ### Main Dashboard Overview
 
-> **New in v0.9.0** — The dashboard and authentication pages were redesigned. A shared
-> stylesheet replaces the per-page CSS, status is shown as colored pill badges, timestamps
-> are formatted for readability, native browser pop-ups are replaced with non-blocking
-> toasts and in-page dialogs, and the layout is now responsive on mobile. This is a visual
-> update only — no configuration or API changes, and existing deployments are unaffected.
+> **New in v0.10.0:** an Agent column, the auto-update policy badge, the SSH config bar
+> above the table and dashboard times in the browser's time zone. See
+> [Automatic Updates](#automatic-updates).
 
 ![Main Dashboard](images/opkssh-1.png)
 ![Main Dashboard](images/opkssh-1b.png)
@@ -195,16 +213,19 @@ The main dashboard provides:
   - SSH User
   - Group (colored badge, clickable for inline editing)
   - SSH-Agent forwarding status (toggle on/off per host)
-  - Deployment Status (success/incomplete/failed)
-  - Timestamp of last report
+  - Deployment Status (success, incomplete, failed, rolled_back, uninstalled)
+  - Agent (auto-update agent state: active, outdated, stale, revoked or `-`)
+  - Timestamp of last report, in the browser's time zone
   - opkssh Version installed
   - Operating System information
   - Actions (Edit/Delete buttons)
 - **Group Filter Dropdown** - Filter deployments by group
 - **Manage Groups Button** - Access group management modal
 - **Generate Bootstrap Command** button for one-command deployments
-- **SSH Config Generator** with hostname/IP mode selection
-- **API Endpoints** quick access links
+- **SSH Config Generator** with hostname/IP mode selection, above the table
+- **Auto-update policy badge** in the header, for example `Auto-update: latest (+3 d) → 0.21.1`
+- **Test notification** button in the header when Gotify is enabled
+- **API Endpoints** quick access links in the footer
 
 ![Dashboard with Deployments](images/opkssh-gui-added.png)
 
@@ -219,7 +240,7 @@ Organize your deployments into logical groups with visual distinction and filter
 #### Group Assignment
 
 - **Single group per deployment** - Each deployment can belong to one group (optional, defaults to "Ungrouped")
-- **Implicit group creation** - Simply type a new group name to auto-create it
+- **Implicit group creation**: type a new group name to create it
 - **Bootstrap token support** - Pre-assign group when generating bootstrap commands
 - **Inline editing** - Click the group badge in the table to quickly change a deployment's group
 
@@ -248,72 +269,81 @@ When downloading SSH config:
 
 ### Bootstrap Deployment Feature
 
-The bootstrap deployment feature enables one-command opkssh installation without manual script distribution or configuration files.
+The bootstrap installs opkssh on a host with one command. You need no script copies and no `.env` file on the host.
 
 #### Generate Bootstrap Command
 
-![Bootstrap Modal - Initial](images/opkssh-2-bootstrap.png)
+![Bootstrap modal, initial state](images/opkssh-2-bootstrap.png)
 
-Click the "Generate Bootstrap Command" button to open the bootstrap modal where you can:
-- View the tracker URL (automatically populated)
-- Select a **Group** for the deployment (with autocomplete from existing groups)
-- Enable **Non-interactive mode** to pre-configure all deployment values for fully automated installation
-- Generate a time-limited deployment token
+Click "Generate Bootstrap Command" to open the bootstrap dialog. In the dialog you can:
+- check the tracker URL (filled in automatically)
+- select a **Group** for the deployment (autocomplete from existing groups)
+- enable **Non-interactive mode** to preset all deployment values for an unattended install
+- choose the **Auto-update agent** setting and the **Daily check time** (see [Automatic Updates](#automatic-updates))
+- generate a time-limited deployment token
 
-![Bootstrap Modal - Generated](images/opkssh-3-bootstrap.png)
+![Bootstrap modal with a generated command](images/opkssh-3-bootstrap.png)
 
-After clicking "Generate", you receive:
-- A ready-to-use `curl | bash` command
-- Token expiry countdown (default: 1 hour)
-- One-click "Copy to Clipboard" functionality
-- Option to regenerate the token
-- Reusable token - use the same command on multiple servers within the expiry window
+After "Generate" the dialog shows:
+- a ready-to-use `curl | bash` command
+- a token expiry countdown (default: 1 hour)
+- a "Copy to Clipboard" button
+- a button to regenerate the token
+
+The token is reusable. The same command deploys several hosts until the token expires.
+
+The generated script contains no tracker credentials. It authenticates with its bootstrap token. That token allows only host-level requests: read the host's own record, report its status, register an auto-update agent and query the target version.
 
 #### Bootstrap Script in Action
 
 **On a fresh system without opkssh:**
 
-![Bootstrap Menu - New System](images/opkssh-menu-new-system.png)
+![Bootstrap menu on a new system](images/opkssh-menu-new-system.png)
 
-The bootstrap script automatically:
-- Detects that opkssh is not installed
-- Checks the latest available version
-- Presents a clean menu with options to install or cancel
+The bootstrap script:
+- detects that opkssh is not installed
+- asks the tracker for the version its update policy selects
+- offers to install it or to cancel
 
-**On a system with existing opkssh installation:**
+**On a system with an existing opkssh installation:**
 
-![Bootstrap Menu - Existing Installation](images/opkssh-menu-existing-install.png)
+![Bootstrap menu on an existing installation](images/opkssh-menu-existing-install.png)
 
-The smart bootstrap script:
-- Detects the installed opkssh version
-- Checks for available updates
-- Finds existing configuration in `/etc/opk`
-- Offers context-aware options:
-  - Reconfigure existing installation
-  - Report current status to tracker
-  - Cancel
+The script detects the installed version, the configuration in `/etc/opk` and the state of the auto-update agent. It then offers the options that fit:
+
+```
+  1) Update to 0.21.1
+  2) Reconfigure
+  3) Report status to tracker
+  4) Set up auto-update / change schedule
+  5) Remove auto-update
+  6) Uninstall opkssh completely
+  0) Cancel
+```
+
+Option 6 removes opkssh and its sshd configuration from the host. It asks you to type the hostname to confirm. Before it changes anything it checks the sshd configuration with `sshd -t` and writes an archive of the opkssh files to `/var/backups/opkssh-<date>.<random>.tar.gz`. If sshd fails after the change, the script restores the previous files. The host then shows as `uninstalled` in the dashboard and is left out of the SSH config.
 
 **Installation and Configuration Process:**
 
-![Installation Progress](images/opkssh-install-status.png)
+![Installation progress](images/opkssh-install-status.png)
 
-The bootstrap script handles the complete deployment process:
-1. Downloads and installs opkssh
-2. Configures OpenID provider settings
-3. Sets up user authorization
-4. Configures SSHD for opkssh authentication
-5. Sets up SSH agent forwarding (with multi-shell support: bash, zsh, fish)
-6. Reports deployment status to the tracker
-7. All with detailed progress feedback and error handling
+The bootstrap script:
+1. downloads the opkssh release binary from GitHub and checks its SHA-256 against the digest the tracker supplies
+2. runs `install-linux.sh` from the same release tag with the verified binary
+3. configures the OpenID provider settings
+4. sets up user authorization
+5. configures sshd for opkssh authentication
+6. sets up SSH agent forwarding (bash, zsh and fish)
+7. sets up the auto-update agent, if chosen
+8. reports the deployment status to the tracker
+
+A fresh install that fails before the configuration step is complete is undone. The script restores the files it saved, checks sshd and reports "rolled back, opkssh is not installed".
 
 **Reporting to Tracker:**
 
-![Report to Tracker](images/opkssh-report-tracker.png)
+![Report to tracker](images/opkssh-report-tracker.png)
 
-After installation or when using the "Report status" option, the script:
-- Collects hostname, alias, IP, user, and configuration details
-- Reports deployment status to the tracker server
-- Confirms successful registration
+After an install, or with the "Report status" option, the script collects hostname, alias, IP, user and configuration details and reports them to the tracker.
 
 ### Deployment Management
 
@@ -328,12 +358,21 @@ Click the "Edit" button on any deployment to modify:
 - SSH User
 - Changes are saved immediately with visual feedback
 
+Only the fields you change are saved.
+An IP or SSH user you change is locked and shows a lock icon.
+Check-ins of the host's auto-update agent leave a locked field as you set it.
+To unlock a field, clear it and save.
+The field keeps its stored value until the host reports a new one.
+A bootstrap run on the host overwrites both fields and removes the locks.
+
 #### Delete Deployments
 
 Each deployment row has a "Delete" button that:
 - Shows a confirmation dialog before deletion
 - Immediately removes the deployment from the tracker
 - Updates the dashboard statistics
+
+Deleting a host with an auto-update agent also revokes the agent. The confirmation dialog says so. A host with an active agent cannot be renamed in the dashboard: revoke the agent first or run the bootstrap on the host again.
 
 #### Toggle SSH Agent Forwarding
 
@@ -348,7 +387,7 @@ The tracker can generate OpenSSH configuration for all successful deployments.
 
 **Using IP Address Mode:**
 
-![SSH Config - IP Mode](images/opkssh-gui-sshconfig.png)
+![SSH config in IP mode](images/opkssh-gui-sshconfig.png)
 
 Select "Use IP Address" to generate SSH config with:
 - IP address in the `HostName` field
@@ -357,7 +396,7 @@ Select "Use IP Address" to generate SSH config with:
 
 **Using Hostname Mode:**
 
-![SSH Config - Hostname Mode](images/opkssh-gui-sshconfig-hostname.png)
+![SSH config in hostname mode](images/opkssh-gui-sshconfig-hostname.png)
 
 Select "Use Hostname" to generate SSH config with:
 - Hostname in the `HostName` field
@@ -379,20 +418,55 @@ Click "Download SSH Config" to download the configuration file, which can be:
 
 ![API Documentation](images/opkssh-gui-api.png)
 
-The dashboard provides access to interactive API documentation at `/openapi.json`, showing all available endpoints:
-- **POST /report** - Submit deployment reports
-- **GET /reports** - Retrieve all deployment reports
-- **DELETE /reports** - Clear all reports
-- **GET /reports/{hostname}** - Get specific deployment
-- **DELETE /reports/{hostname}** - Delete specific deployment
-- **PATCH /reports/{hostname}** - Update deployment (e.g., SSH agent setting)
-- **GET /ssh-config** - Generate SSH configuration
-- **GET /health** - Health check endpoint
-- **POST /api/bootstrap-token** - Create bootstrap deployment token
-- **GET /bootstrap** - Download bootstrap installation script
-- **GET /api/scripts/{script_name}** - Download deployment scripts
-- **GET /api/latest-opkssh-version** - Get latest opkssh version from GitHub
-- **GET /api/deployment-history/{hostname}** - View deployment timeline
+The dashboard links the interactive API documentation at `/docs` and the OpenAPI schema at `/openapi.json`.
+
+Admin endpoints (dashboard login, basic auth or OIDC session):
+
+| Endpoint | Purpose |
+|----------|---------|
+| `POST /report` | Submit a deployment report (manual scripts) |
+| `GET /reports` | List all deployment reports |
+| `DELETE /reports` | Clear all reports and revoke every active agent |
+| `GET /reports/{hostname}` | Get one deployment |
+| `PATCH /reports/{hostname}` | Update a deployment, for example the SSH agent setting |
+| `DELETE /reports/{hostname}` | Delete a deployment and revoke its agent |
+| `GET /ssh-config` | Generate an SSH config |
+| `POST /api/bootstrap-token` | Create a bootstrap token |
+| `GET /api/deployment-history/{hostname}` | Deployment timeline of a host |
+| `GET /api/groups`, `PUT` and `DELETE /api/groups/{name}` | List, edit and delete groups |
+| `GET /api/agents` | List auto-update agents |
+| `POST /api/agents/{id}/revoke` | Revoke an agent |
+| `POST /api/notify/test` | Send a Gotify test message |
+
+Endpoints for hosts and scripts:
+
+| Endpoint | Auth | Purpose |
+|----------|------|---------|
+| `GET /health` | none | Health check with version and `last_write_error` |
+| `GET /bootstrap?token=<id>` | bootstrap token | Download the bootstrap script |
+| `GET /api/scripts/{script_name}?token=<id>` | bootstrap token | Download a deployment script |
+| `GET /api/latest-opkssh-version` | none (token optional) | Latest opkssh version from the GitHub cache |
+| `GET /api/agent/record` | bootstrap token | The host's own record |
+| `POST /api/agent/register` | bootstrap token | Issue an agent token |
+| `GET /api/agent/target` | bootstrap or agent token | Target version and SHA-256 |
+| `POST /api/agent/report` | bootstrap or agent token | Report status; an agent gets a new token back |
+| `DELETE /api/agent/self` | agent token | Deregister the agent |
+
+An agent token acts only for its own hostname. Host tokens are refused on admin endpoints, and admin credentials are refused on `/api/agent/*`.
+
+State-changing dashboard endpoints require the header `X-Requested-With: opkssh-dashboard`.
+This covers `PATCH /reports/{hostname}`, `DELETE /reports`, `POST /api/bootstrap-token`, `PUT` and `DELETE /api/groups/{name}`, `POST /api/agents/{id}/revoke` and `POST /api/notify/test`.
+Requests without it get 403.
+`POST /report` and `DELETE /reports/{hostname}` work without the header, so the shell scripts are unaffected.
+On these two routes, a request without the header is refused if it carries the session cookie or an `Origin` or `Referer` from another host.
+Swagger "Try it out" at `/docs` does not send the header, so the dashboard endpoints above answer 403 there.
+Add the header when you call the other endpoints from your own scripts:
+
+```bash
+curl -u admin:secret -X POST -H "X-Requested-With: opkssh-dashboard" \
+  -H "Content-Type: application/json" -d '{"tracker_url": "https://tracker.example.com"}' \
+  https://tracker.example.com/api/bootstrap-token
+```
 
 Each endpoint shows authentication requirements (lock icon) and supports the OpenAPI/Swagger specification.
 
@@ -423,11 +497,195 @@ docker-compose restart
 
 ---
 
+## Automatic Updates
+
+> **New in v0.10.0**
+
+The bootstrap can install `opkssh-agent` on a host. The agent runs once a day, asks the tracker which opkssh version the host should run, installs it and reports the result. The tracker decides the version through its update policy. A failed update is rolled back on the host.
+
+### Enable the agent
+
+In the bootstrap dialog, the **Auto-update agent** setting has three values:
+
+| Value | Effect |
+|-------|--------|
+| Ask on the host | The script asks `Set up automatic updates? [Y/n]` and the time. Interactive mode only. |
+| Set up auto-update | The script installs the agent without asking. |
+| No auto-update | The script installs no agent and leaves an existing one alone. |
+
+**Daily check time** sets the schedule (24 h format, host local time). The default comes from `agent.default_schedule`. In non-interactive mode the default value is taken from `agent.enable_by_default`.
+
+On a host that already runs opkssh, menu option 4 of the bootstrap sets up the agent or changes its schedule. Option 5 removes it.
+
+Existing hosts get the agent only when you run the bootstrap on them again. Until then the Agent column shows `-`.
+
+### What the agent does
+
+The bootstrap installs these files:
+
+| Path | Content |
+|------|---------|
+| `/usr/local/sbin/opkssh-agent` | the agent script |
+| `/etc/opkssh-agent/agent.conf` | tracker URL, hostname, schedule (no secrets) |
+| `/etc/opkssh-agent/token` | the agent token (mode 0600) |
+| `/var/lib/opkssh-agent/` | `failed_versions`, backups, `last_run.json` |
+| `/etc/systemd/system/opkssh-agent.service` and `.timer` | hosts with systemd |
+| `/etc/cron.d/opkssh-agent`, `/etc/logrotate.d/opkssh-agent` | hosts without systemd; log in `/var/log/opkssh-agent.log` |
+
+The timer starts the agent at the scheduled time plus a random delay of up to one hour. A run missed while the host was off follows after the next boot. On cron hosts the agent waits the same random delay itself.
+
+Each run:
+1. asks the tracker for the target version and its SHA-256
+2. checks in without changes when the host is up to date, the policy is `paused` or the target is blocked on this host
+3. backs up the opkssh binary, `/etc/opk`, the sshd configuration and `/etc/sudoers.d/opkssh*`
+4. downloads the release binary from GitHub, checks the SHA-256 and runs `install-linux.sh` from the same release tag
+5. checks `opkssh --version`, `sshd -t`, the `AuthorizedKeysCommand` and the files in `/etc/opk`
+6. on failure, restores the backup, reloads sshd, blocks the version and reports `rolled_back`
+7. reports `success` with the old and new version
+
+A blocked version is not retried on that host. The host updates again once the tracker offers a different version. To retry a blocked version, delete its line from `/var/lib/opkssh-agent/failed_versions`. The dashboard tooltip of the Agent column lists the blocked versions.
+
+The agent handles sshd under socket activation. With `ssh.socket` and `Accept=no` it restarts sshd instead of reloading it. With `Accept=yes` it only checks the configuration with `sshd -t`, because each new connection starts its own sshd.
+
+### Update policy
+
+The policy lives in `config.toml` and applies to all hosts. The tracker reads it at startup, so restart the tracker after a change.
+
+```toml
+[auto_update]
+policy = "latest"          # latest | pinned | paused
+pinned_version = ""        # for policy = "pinned", e.g. "0.21.0"
+min_release_age_days = 3   # wait this long after a GitHub release
+
+[agent]
+default_schedule = "03:00"
+enable_by_default = true
+stale_after_days = 3
+max_requests_per_hour = 30
+```
+
+| Policy | Target version |
+|--------|----------------|
+| `latest` | The newest GitHub release that is at least `min_release_age_days` old. A host that runs a newer version keeps it. |
+| `pinned` | Exactly `pinned_version`. Hosts with a newer version are downgraded to it. |
+| `paused` | No updates. Agents only check in. |
+
+An invalid `policy` value is logged as an error and treated as `paused`.
+
+The tracker records the SHA-256 of each release binary and installer the first time it sees them (`release_pins.json`). If GitHub later reports a different digest for the same release, the tracker stops offering that release and logs an error. After you have checked the release, edit `release_pins.json` by hand to clear the alarm.
+
+### Agent states in the dashboard
+
+| Badge | Meaning |
+|-------|---------|
+| `active` | The agent checked in within `agent.stale_after_days` |
+| `outdated` | The agent script is older than the one this tracker ships. Run the bootstrap on the host again. |
+| `stale` | No check-in for `agent.stale_after_days` days |
+| `revoked` | The agent was revoked |
+| `-` | The host has no agent |
+
+The **Revoke** button in a row revokes the agent of that host. The agent then gets HTTP 401, logs it and stops reporting. Deleting a host also revokes its agent.
+
+### Commands on the host
+
+```bash
+opkssh-agent status       # schedule, last run, blocked versions, token state
+opkssh-agent run          # run an update check now
+opkssh-agent uninstall    # deregister at the tracker and remove the agent
+```
+
+`opkssh-agent status` reports `Token: REJECTED` when the tracker no longer accepts the token. On systemd hosts it also lists the timer.
+
+`opkssh-agent uninstall` removes the timer or cron entry, the agent files, the token and the agent log. opkssh itself stays installed. Exit codes:
+
+| Code | Meaning |
+|------|---------|
+| 0 | Removed and deregistered |
+| 1 | Deregistered, but some local files are left |
+| 4 | Not deregistered (tracker unreachable or error). Revoke the agent in the dashboard. |
+| 75 | An agent run holds the lock. Try again later. |
+
+Bootstrap menu option 5 runs the same uninstall.
+
+### Recover a rejected agent
+
+Each check-in gives the agent a new token. The agent keeps the previous one in `/etc/opkssh-agent/token.prev` and retries with it once. A tracker restored from a backup that misses at most one check-in of a host keeps working. If both tokens are rejected:
+
+1. Revoke the agent in the dashboard.
+2. Run the bootstrap command on the host again.
+
+Without the revoke the tracker refuses the new registration with HTTP 409.
+
+### Security notes
+
+- The bootstrap URL carries the token as `?token=<id>`. The tracker masks it in its own access log. A reverse proxy in front of the tracker logs the full URL. Mask query strings in the proxy log or keep the token lifetime short.
+- A bootstrap token is not bound to a host. Within its lifetime it can register any hostname. Each use is logged on the token.
+- The agent does not put its token on a command line. curl reads the header from stdin.
+
+---
+
+## HTTPS Behind a Reverse Proxy
+
+Run the tracker behind a reverse proxy that terminates TLS, for example Nginx Proxy Manager, Caddy or Traefik. Set `bootstrap.enable_https_only = true` so bootstrap tokens can only be created for an `https://` tracker URL. The agent stores this URL and uses it for every check-in.
+
+By default the tracker ignores `X-Forwarded-For` and `X-Forwarded-Proto`. It then logs the proxy's address as the client and builds `http` URLs for itself. In OIDC mode the SSO provider then sends users back to an `http` URL after logout.
+
+Set the environment variable `FORWARDED_ALLOW_IPS` to the proxy's address, exactly as the tracker logs it:
+
+```yaml
+services:
+  opkssh-tracker:
+    image: ghcr.io/basti-fantasti/opkssh-tracker:latest
+    environment:
+      - FORWARDED_ALLOW_IPS=172.30.0.10
+```
+
+Rules:
+- Give the proxy a fixed IP on a Docker network it shares with the tracker. Publish no tracker port.
+- Do not trust a Docker gateway address such as `172.20.0.1`. Connections to a published port arrive from the gateway, so every client would be trusted.
+- Separate several addresses with commas. CIDR ranges work too, but a range that covers a Docker network includes its gateway.
+- Unset or empty, the setting is off. This is also the default for a proxy on `127.0.0.1`. Installs without Docker behind a local nginx need `FORWARDED_ALLOW_IPS=127.0.0.1`.
+
+Example with Nginx Proxy Manager on a shared network:
+
+```yaml
+services:
+  opkssh-tracker:
+    image: ghcr.io/basti-fantasti/opkssh-tracker:latest
+    container_name: opkssh-tracker
+    # No "ports:": only the proxy reaches the tracker.
+    environment:
+      - DATA_DIR=/data
+      - FORWARDED_ALLOW_IPS=172.30.0.10
+    networks:
+      - proxy
+
+  npm:
+    image: jc21/nginx-proxy-manager:latest
+    ports:
+      - "80:80"
+      - "443:443"
+      - "81:81"
+    networks:
+      proxy:
+        ipv4_address: 172.30.0.10
+
+networks:
+  proxy:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+```
+
+In Nginx Proxy Manager, point the proxy host at `opkssh-tracker`, port `8080`, scheme `http`. The tracker still needs internet access for GitHub and, in OIDC mode, for the SSO provider. See [Docker Network Requirements](#docker-network-requirements).
+
+---
+
 ## Client Scripts Usage
 
 The client scripts are used on your local machine to deploy opkssh to remote hosts and manage SSH configurations.
 
-All scripts can be found in the `scripts/` directory.
+All scripts can be found in the `deployment-scripts/` directory.
 
 ### Prerequisites
 
@@ -596,7 +854,7 @@ PROVIDER_EXPIRY="24h"
 USER_EMAIL="your-email@yourdomain.com"
 ```
 
-### Server Configuration (server/config.toml)
+### Server Configuration (config.toml)
 
 ```toml
 [server]
@@ -612,6 +870,58 @@ password = "secure-password"
 default_use_hostname = true
 ```
 
+### Tracker Environment Variables
+
+Set these in `docker-compose.yml` under `environment:`. They keep secrets out of `config.toml`.
+
+| Variable | Purpose |
+|----------|---------|
+| `DATA_DIR` | Data directory, `/data` in the image |
+| `BOOTSTRAP_ENCRYPTION_KEY` | Encryption key; wins over the config and `/data/encryption.key` |
+| `GITHUB_API_TOKEN` | GitHub token for higher API rate limits |
+| `OPKSSH_GOTIFY_TOKEN` | Gotify application token; wins over `notify.gotify.app_token` |
+| `FORWARDED_ALLOW_IPS` | Proxy addresses whose `X-Forwarded-*` headers are trusted, see [HTTPS Behind a Reverse Proxy](#https-behind-a-reverse-proxy) |
+
+### Gotify Notifications
+
+The tracker can push events to a [Gotify](https://gotify.net) server. Notifications are off by default.
+
+1. In Gotify, create an application (Apps, Create Application) and copy its token.
+2. Add the section to `config.toml`:
+
+   ```toml
+   [notify.gotify]
+   enabled = true
+   url = "https://gotify.example.com"
+   events = ["failed", "rolled_back", "stale", "new_release", "agent_reregistered",
+             "agent_registered"]
+   cooldown_minutes = 360
+   ```
+
+3. Pass the token in the environment variable `OPKSSH_GOTIFY_TOKEN`. It takes precedence over `app_token` in `config.toml`, so the token stays out of the file. Copy `.env.gotify.example` to `.env.gotify`, enter the token, and enable the `env_file` lines in `docker-compose.yml`:
+
+   ```bash
+   cp .env.gotify.example .env.gotify
+   chmod 600 .env.gotify
+   ```
+
+4. Restart the tracker and click **Test notification** in the dashboard header. A toast shows whether Gotify accepted the message.
+
+| Event | Sent when |
+|-------|-----------|
+| `failed` | A host reports status `failed`, from the bootstrap, the agent or `/report` |
+| `rolled_back` | An agent update failed and the agent restored the previous version |
+| `stale` | An agent has not checked in for `agent.stale_after_days`; sent once until it checks in again |
+| `new_release` | GitHub has an opkssh release newer than the last one announced |
+| `agent_reregistered` | The bootstrap replaced a host's agent or changed its schedule or version |
+| `agent_registered` | A host that already had a deployment record got its first agent |
+
+The same event for the same host is sent once per `cooldown_minutes` (default 360). A host that fails every night therefore sends one message per night, not one per retry. The cooldown is kept in memory and resets on restart. Set it to 0 to send every event.
+
+Each event sends at most 20 messages per hour over all hosts. The tracker drops further messages of that event for the rest of the hour and logs one warning. A dropped message does not start the cooldown of its host.
+
+`url` must start with `https://`. Message priorities per event go into `[notify.gotify.priority]` as integers from 0 to 10. See `config.toml.example` for all keys.
+
 ---
 
 ## OIDC Authentication Setup
@@ -622,7 +932,7 @@ The tracker supports three authentication modes:
 No authentication required. Use only for development.
 
 ### Mode: basic
-HTTP Basic Auth with username/password (default). Session-based authentication enables proper logout functionality - users authenticate once and receive a session cookie.
+HTTP Basic Auth with username/password (default). Session-based authentication makes logout work. Users authenticate once and receive a session cookie.
 
 **How Basic Auth Logout Works:**
 - On login, credentials are verified and a session is created
@@ -644,7 +954,7 @@ OpenID Connect with your SSO provider using PKCE (Proof Key for Code Exchange).
 6. User email is verified against `allowed_emails` list
 7. Session is created with secure cookie
 
-**OIDC Discovery:** Only the issuer URL from `[deployment.provider]` is needed - all other endpoints (authorization, token, logout) are automatically discovered from the provider's well-known configuration.
+**OIDC Discovery:** Only the issuer URL from `[deployment.provider]` is needed. All other endpoints (authorization, token, logout) are automatically discovered from the provider's well-known configuration.
 
 #### OIDC Configuration
 
@@ -747,6 +1057,66 @@ docker exec -it opkssh-tracker python -c "import httpx; print(httpx.get('https:/
 ---
 
 ## Upgrading from Previous Versions
+
+### Upgrading from 0.9 to 0.10
+
+Version 0.10 reads the data files and the `config.toml` of 0.9 without conversion. Deployments, groups, history and `encryption.key` keep their content. Timestamps that 0.9 wrote without a time zone are read as UTC. The tracker adds `agent_tokens.json`, `notify_state.json` and `release_pins.json` to the data directory.
+
+#### 1. Check your data before the upgrade
+
+The image contains a check tool. It copies the data directory and `config.toml` into its own temporary directory and runs every check on that copy. Run it on a copy of your installation with the image you are about to deploy:
+
+```bash
+docker compose down
+mkdir -p /tmp/tracker-copy
+cp -a data config.toml /tmp/tracker-copy/
+docker compose up -d          # the old version runs on while you check
+docker run --rm -v /tmp/tracker-copy:/check ghcr.io/basti-fantasti/opkssh-tracker:0.10.0 \
+  python tools/check_migration.py --data /check/data --config /check/config.toml
+rm -rf /tmp/tracker-copy      # the copy holds encryption.key and host data
+```
+
+Each check prints one line with `OK`, `WARN` or `FAIL`. The exit code is 1 when at least one check fails. The tool prints no secrets. Add `--quiet-hosts` to hide hostnames and IPs. Fix every `FAIL` before you switch to 0.10. A common one is a host record whose alias, IP or user fails validation: correct it in the dashboard.
+
+Back up the whole `data` directory before the upgrade. See [Backup and restore](#server-management).
+
+#### 2. Configuration
+
+No change is required. All new sections have defaults:
+
+| Section | Purpose |
+|---------|---------|
+| `[auto_update]` | Update policy: `policy`, `pinned_version`, `min_release_age_days` |
+| `[agent]` | `default_schedule`, `enable_by_default`, `stale_after_days`, `max_requests_per_hour` |
+| `[rate_limit]` | `bootstrap_requests_per_hour` |
+| `[notify.gotify]` | Gotify notifications, off by default |
+| `[github]` | New keys `api_base`, `download_base`, `raw_base` (mirrors and tests only) |
+
+Without the key `agent.enable_by_default`, the default is `false`. An upgraded 0.9 config therefore sets up no agent in non-interactive bootstrap runs. Add `enable_by_default = true` under `[agent]` to change that. Copy the new sections from `config.toml.example` to see all options.
+
+The environment variable `FORWARDED_ALLOW_IPS` replaces the old implicit trust of `127.0.0.1`. Set it if the tracker runs behind a reverse proxy. See [HTTPS Behind a Reverse Proxy](#https-behind-a-reverse-proxy).
+
+#### 3. Change the admin password (basic mode)
+
+In basic auth mode, bootstrap scripts generated by 0.9 contained the admin password in plain text. Each host that ran such a script may still hold a copy, for example in a shell history, a log or a saved script. Change `auth.password` in `config.toml` after the upgrade and restart the tracker. Scripts generated by 0.10 contain no credentials.
+
+#### 4. Create new bootstrap commands
+
+Do not reuse bootstrap commands created with 0.9. Create new ones in the dashboard:
+
+- In OIDC mode, 0.9 scripts carried a JWT. 0.10 rejects it, so those scripts cannot report.
+- Non-interactive tokens from 0.9 without an SSH user set `deployment.default_principal` (usually `root`) as the user of every host they run on.
+- Tokens from 0.9 carry no auto-update setting.
+
+The tracker removes expired tokens every hour.
+
+#### 5. Install the agent on existing hosts
+
+Existing hosts keep working without changes. They get the auto-update agent only when you run a new bootstrap command on them. Choose "Set up auto-update" in the bootstrap dialog, or menu option 4 on the host.
+
+#### 6. Image tags
+
+`ghcr.io/basti-fantasti/opkssh-tracker:latest` points at the newest release. To stay on one version, use its tag, for example `:0.10.0`.
 
 ### Migration from v0.7.x to v0.8.x (Authentication Changes)
 
@@ -898,6 +1268,21 @@ Get a specific deployment report by hostname.
 
 **Requires authentication if enabled.**
 
+### `PATCH /reports/{hostname}`
+Update fields of a deployment report: `hostname`, `alias`, `ip`, `user`, `group`, `ssh_agent`, `ip_locked`, `user_locked`.
+Fields not in the body stay as they are.
+
+**Requires authentication if enabled** and the header `X-Requested-With: opkssh-dashboard`.
+
+Lock flags for `ip` and `user`:
+- A new value that differs from the stored one sets `<field>_locked` to `true`. Agent check-ins then keep the stored value.
+- An empty string (`"ip": ""`) empties the stored value and sets `<field>_locked` to `false`. The next agent check-in fills the field again.
+- `"ip_locked": false` without `ip` unlocks the field and keeps its value.
+- An explicit `<field>_locked` in the body overrides the automatic flag. An empty value is the exception: `{"ip": "", "ip_locked": true}` stores `ip_locked: false`, because a lock on an empty field pins nothing.
+
+The dashboard behaves differently when you clear a field.
+It sends only `<field>_locked: false`, so the stored value stays until the host reports.
+
 ### `DELETE /reports/{hostname}`
 Delete a deployment report.
 
@@ -915,6 +1300,8 @@ Generate SSH config for all successful deployments.
 - `group` - Filter by group name (optional)
 
 **Response:** OpenSSH config format text
+
+A host that reported no IP (empty or `unknown`) gets no `Host` block in IP mode. The config shows `# skipped <host>: no IP` in its place. In hostname mode the host stays in the config with the comment `# IP: none`.
 
 ### `GET /api/groups`
 List all groups with deployment counts and colors.
@@ -954,6 +1341,8 @@ Delete a group. Associated deployments become "Ungrouped".
 
 ### `GET /health`
 Health check endpoint (no authentication required).
+
+`last_write_error` is `null` until a data file write fails. After a failure it holds the time and a short reason, for example `{"at": "2026-12-24T10:00:00+00:00", "reason": "OSError: No space left on device"}`. It shows no paths and no data. The value stays until the tracker restarts, so a monitor sees a failure even after later writes succeeded. The endpoint still answers 200: alert on the field, not on the status code.
 
 ### `GET /`
 Web dashboard showing all deployments with statistics.
@@ -1003,7 +1392,7 @@ cat config.toml
 - Verify port binding: `netstat -tulpn | grep 8080`
 
 **Authentication failures:**
-- Verify credentials in `server/config.toml`
+- Verify credentials in `config.toml`
 - Verify credentials in `.env` match server config
 
 ### Client Script Issues
@@ -1026,7 +1415,7 @@ cat config.toml
 
 **"Authentication failed":**
 - Verify `TRACKER_USER` and `TRACKER_PASS` in `.env`
-- Verify they match `server/config.toml`
+- Verify they match `config.toml`
 - Check auth mode in config: `[auth] mode = "basic"` or `"oidc"`
 
 ### OIDC Issues
@@ -1077,11 +1466,12 @@ traceroute your-tracker-server
 
 ## Security Considerations
 
-1. **Change default passwords** - Always change the default password in `server/config.toml`
-2. **Use HTTPS** - Consider putting the tracker behind a reverse proxy with SSL/TLS
-3. **Firewall rules** - Restrict access to port 8080 to known client IPs
-4. **Keep .env private** - Never commit `.env` to version control
-5. **Regular updates** - Update the Docker image regularly: `docker-compose pull && docker-compose up -d`
+1. **Change the default password** in `config.toml` before the first start.
+2. **Use HTTPS**: run the tracker behind a reverse proxy with TLS and set `bootstrap.enable_https_only = true`. Agents send their token on every check-in. See [HTTPS Behind a Reverse Proxy](#https-behind-a-reverse-proxy).
+3. **Firewall rules**: restrict access to port 8080 to the proxy and known clients.
+4. **Keep secrets out of version control**: `.env`, `config.toml` and the `data` directory.
+. **Proxy logs**: the bootstrap URL carries the token in its query string. Mask query strings in the proxy log.
+7. **Change the admin password after upgrading from 0.9** in basic mode. See [Upgrading from 0.9 to 0.10](#upgrading-from-09-to-010).
 
 ---
 
