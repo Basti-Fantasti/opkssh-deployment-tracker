@@ -80,8 +80,14 @@ issuer = "https://sso.example.com"
 # Get this from your OIDC provider's application settings
 client_id = "your-client-id-here"
 
-# Token expiry duration
-# Examples: "24h", "12h", "1h", "30m"
+# Expiry policy the bootstrap writes into the provider line of new hosts.
+# Allowed: "12h", "24h", "48h", "1week", "oidc", "oidc_refreshed".
+# Note the underscore in "oidc_refreshed": opkssh rejects "oidc-refreshed"
+# and then refuses every login on the host. "never" is not offered.
+# Any other value, "never" included, is logged and replaced with "24h".
+# To change the expiry on hosts with an agent, use the dashboard: a global
+# value (header chip), one per group (Manage Groups) or one per host (click
+# the Expiry cell). The agent applies it in its nightly run.
 expiry = "24h"
 
 # ============================================================================
@@ -229,6 +235,18 @@ stale_after_days = 3
 # Counted in memory per server process: restarts reset the counters.
 max_requests_per_hour = 30
 
+[agent.self_update]
+# Agents replace themselves with the signed agent in this image when it is
+# newer than theirs. Which hosts get the offer:
+#   "on"      every host with an older agent
+#   "canary"  only the hosts in canary_hosts (tracker hostname or alias)
+#   "paused"  no host
+# An unknown value is logged and counts as "paused". An image without a
+# signed agent offers nothing, whatever the mode.
+mode = "on"
+# Hostnames or aliases as the dashboard shows them, e.g. ["web1", "db1"].
+canary_hosts = []
+
 # ============================================================================
 # RATE LIMITS
 # ============================================================================
@@ -261,11 +279,20 @@ app_token = ""
 #   new_release         a newer opkssh release is on GitHub
 #   agent_reregistered  a host's agent was replaced or re-registered
 #   agent_registered    a host with a deployment record got its first agent
+#   update_summary      one message listing the opkssh version changes hosts
+#                       reported (updates, downgrades, installs) and the
+#                       agent self-updates
 events = ["failed", "rolled_back", "stale", "new_release", "agent_reregistered",
-          "agent_registered"]
+          "agent_registered", "update_summary"]
 # The same event for the same host is sent at most once per this many
 # minutes (0: every time). Kept in memory; a restart resets it.
 cooldown_minutes = 360
+# update_summary is sent when no version change has come in for this many
+# minutes (1-1440). A nightly batch of updates becomes one message.
+summary_quiet_minutes = 60
+# If changes keep coming in, it is sent anyway once the oldest change is this
+# many hours old (1-168).
+summary_max_delay_hours = 6
 
 [notify.gotify.priority]
 # Gotify message priority per event (0-10); missing keys use these defaults
@@ -275,3 +302,4 @@ stale = 5
 new_release = 3
 agent_reregistered = 4
 agent_registered = 4
+update_summary = 4

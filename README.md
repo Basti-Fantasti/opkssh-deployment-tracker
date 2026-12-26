@@ -68,6 +68,9 @@ The result? Secure, modern SSH authentication without the hassle of key manageme
   - [SSH Config Generator](#ssh-config-generator)
   - [API Documentation](#api-documentation)
 - [Automatic Updates](#automatic-updates)
+  - [Provider expiry](#provider-expiry)
+  - [Agent self-update](#agent-self-update)
+  - [Signing keys](#signing-keys)
 - [HTTPS Behind a Reverse Proxy](#https-behind-a-reverse-proxy)
 - [Client Scripts Usage](#client-scripts-usage)
 - [Configuration](#configuration)
@@ -503,6 +506,8 @@ docker-compose restart
 
 The bootstrap can install `opkssh-agent` on a host. The agent runs once a day, asks the tracker which opkssh version the host should run, installs it and reports the result. The tracker decides the version through its update policy. A failed update is rolled back on the host.
 
+The agent can also set the expiry of the tracker's provider in `/etc/opk/providers` ([Provider expiry](#provider-expiry)). It replaces itself with a newer agent signed by the release key ([Agent self-update](#agent-self-update)).
+
 ### Enable the agent
 
 In the bootstrap dialog, the **Auto-update agent** setting has three values:
@@ -526,22 +531,25 @@ The bootstrap installs these files:
 | Path | Content |
 |------|---------|
 | `/usr/local/sbin/opkssh-agent` | the agent script |
-| `/etc/opkssh-agent/agent.conf` | tracker URL, hostname, schedule (no secrets) |
+| `/etc/opkssh-agent/agent.conf` | tracker URL, hostname, schedule, provider issuer and client ID (no secrets) |
 | `/etc/opkssh-agent/token` | the agent token (mode 0600) |
-| `/var/lib/opkssh-agent/` | `failed_versions`, backups, `last_run.json` |
+| `/etc/opkssh-agent/allowed_signers` | public keys the agent accepts for its own updates (mode 0644) |
+| `/var/lib/opkssh-agent/` | `failed_versions`, `failed_agent_versions`, backups, `last_run.json` |
 | `/etc/systemd/system/opkssh-agent.service` and `.timer` | hosts with systemd |
 | `/etc/cron.d/opkssh-agent`, `/etc/logrotate.d/opkssh-agent` | hosts without systemd; log in `/var/log/opkssh-agent.log` |
 
 The timer starts the agent at the scheduled time plus a random delay of up to one hour. A run missed while the host was off follows after the next boot. On cron hosts the agent waits the same random delay itself.
 
 Each run:
-1. asks the tracker for the target version and its SHA-256
-2. checks in without changes when the host is up to date, the policy is `paused` or the target is blocked on this host
-3. backs up the opkssh binary, `/etc/opk`, the sshd configuration and `/etc/sudoers.d/opkssh*`
-4. downloads the release binary from GitHub, checks the SHA-256 and runs `install-linux.sh` from the same release tag
-5. checks `opkssh --version`, `sshd -t`, the `AuthorizedKeysCommand` and the files in `/etc/opk`
-6. on failure, restores the backup, reloads sshd, blocks the version and reports `rolled_back`
-7. reports `success` with the old and new version
+1. asks the tracker for the target version and its SHA-256, the provider expiry and the agent offer
+2. sets the provider expiry when the tracker manages it and the host has another value
+3. checks in without changes when the host is up to date, the policy is `paused` or the target is blocked on this host
+4. backs up the opkssh binary, `/etc/opk`, the sshd configuration and `/etc/sudoers.d/opkssh*`
+5. downloads the release binary from GitHub, checks the SHA-256 and runs `install-linux.sh` from the same release tag
+6. checks `opkssh --version`, `sshd -t`, the `AuthorizedKeysCommand` and the files in `/etc/opk`
+7. on failure, restores the backup, reloads sshd, blocks the version and reports `rolled_back`
+8. reports `success` with the old and new version
+9. installs a newer signed agent when the tracker offers one; the next run uses it
 
 A blocked version is not retried on that host. The host updates again once the tracker offers a different version. To retry a blocked version, delete its line from `/var/lib/opkssh-agent/failed_versions`. The dashboard tooltip of the Agent column lists the blocked versions.
 
@@ -574,12 +582,155 @@ An invalid `policy` value is logged as an error and treated as `paused`.
 
 The tracker records the SHA-256 of each release binary and installer the first time it sees them (`release_pins.json`). If GitHub later reports a different digest for the same release, the tracker stops offering that release and logs an error. After you have checked the release, edit `release_pins.json` by hand to clear the alarm.
 
+### Provider expiry
+
+The third field of a row in `/etc/opk/providers` is the expiry policy of that provider. It sets how long a login through opkssh stays valid. The tracker can manage this value for the row of its own provider (`deployment.provider.issuer` and `client_id`). Agents 1.1.0 and later apply it in their nightly run.
+
+Allowed values: `12h`, `24h`, `48h`, `1week`, `oidc`, `oidc_refreshed`. See the opkssh documentation for their meaning.
+
+> **Warning:** write `oidc_refreshed` with an underscore. The opkssh README spells it `oidc-refreshed`, but opkssh rejects that spelling. One unknown value in `/etc/opk/providers` makes opkssh refuse every login on the host. The tracker accepts only the six values above.
+
+opkssh also knows `never`. The tracker does not offer it: a login without expiry keeps working after the account is disabled at the identity provider.
+
+#### Where to set it
+
+| Level | In the dashboard | Clear it with |
+|-------|------------------|---------------|
+| Global | the chip `Expiry: ...` in the header | `unmanaged` |
+| Group | the select next to each group in **Manage Groups** | `inherit global` |
+| Host | a click on the host's **Expiry** cell | `inherit group` |
+
+The most specific value wins: host, then group, then global. Hosts without a group use the global value. With no value on any level the expiry is unmanaged. The agent then leaves the file alone and only reports the current value.
+
+Each change writes an `expiry-setting` event into the history of every host whose target changes. A global change on 50 hosts writes 50 events.
+
+`deployment.provider.expiry` in `config.toml` is a separate setting. The bootstrap writes it into the provider row when it sets up a host. A managed value replaces it in the host's first nightly run. The bootstrap's own agent check runs with `--check-only` and changes nothing.
+
+#### The Expiry column
+
+| Cell | Meaning |
+|------|---------|
+| `24h` | The value the agent reported. It matches the target, or the expiry is unmanaged. |
+| `24h → 1week (pending)` | The agent sets `1week` in its next run. The tooltip names the level the target comes from. |
+| `no agent` | The host has no active agent. The tracker changes nothing there. |
+
+To apply a change at once, run `opkssh-agent run` on the host or start `opkssh-agent.service`.
+
+#### What the agent changes
+
+The agent reads `PROVIDER_ISSUER` and `PROVIDER_CLIENT_ID` from `agent.conf`. It changes only the third field of the one row with that issuer and client ID. Other rows and comments stay as they are.
+
+- It copies the file, writes the new content to a temp file with the same owner and mode, and renames it into place. opkssh requires mode 0640.
+- It then compares the file with the expected content. On a mismatch it restores the copy and reports `rolled_back`.
+- With no matching row or more than one, it changes nothing and reports `failed`.
+- sshd needs no reload. opkssh reads the file on every login.
+
+Each change writes an `expiry` event into the host's history. A failed or rolled-back change sends a Gotify `failed` or `rolled_back` message. A successful change sends nothing.
+
+`agent.conf` files written before 0.10.0 lack the provider keys. `opkssh-agent status` then shows `Provider exp. : unknown`. Run the bootstrap on the host again to add them. The bootstrap warns when `/etc/opk/providers` has no single row for the tracker's provider. The expiry then stays unmanaged on that host.
+
+### Agent self-update
+
+The tracker image contains the agent, signed with the release key. An agent with an older version downloads it and replaces itself in its nightly run. No SSH access and no bootstrap run is needed.
+
+```toml
+[agent.self_update]
+mode = "on"          # on | canary | paused
+canary_hosts = []    # tracker hostnames or aliases, for mode = "canary"
+```
+
+| Mode | Hosts that get the newer agent |
+|------|--------------------------------|
+| `on` | every host with an older agent |
+| `canary` | only the hosts in `canary_hosts`, matched exactly against hostname or alias |
+| `paused` | none |
+
+An unknown mode is logged and counts as `paused`. The tracker reads the setting at startup, so restart it after a change.
+
+The tracker sends its decision in the agent's target response (`agent_reason`):
+
+| Reason | Meaning |
+|--------|---------|
+| `update_available` | The host gets the newer agent. |
+| `up_to_date` | The host runs the tracker's agent version. |
+| `newer_installed` | The host runs a newer agent. A host never gets an older one. |
+| `paused` | `mode` is `paused` or unknown. |
+| `not_canary` | `mode` is `canary` and the host is not in `canary_hosts`. |
+| `unsigned` | The image has no valid signed agent. The tracker logs the reason once at startup. |
+| `unknown_version` | The tracker does not know the host's agent version. |
+| `bootstrap` | The request came with a bootstrap token. Only agents update themselves. |
+
+#### Checks on the host
+
+The agent runs these steps in order. It stops at the first failure.
+
+1. Download the agent and its signature with the agent token. A download error is retried in the next run and blocks nothing.
+2. The SHA-256 must equal the value from the tracker.
+3. `ssh-keygen -Y verify` must accept the signature against `/etc/opkssh-agent/allowed_signers` (principal `opkssh-agent-release`, namespace `opkssh-agent`).
+4. `bash -n` must accept the file.
+5. Its `AGENT_VERSION=` line must name the offered version. This refuses an older signed agent served under a newer version.
+6. `bash <file> --self-test /etc/opkssh-agent` must load `agent.conf`, find the tools it needs and print the offered version.
+7. The current agent is kept as `/var/lib/opkssh-agent/opkssh-agent.prev`. The new file replaces `/usr/local/sbin/opkssh-agent` by rename.
+8. The installed agent must print its version. Otherwise the agent restores the previous file and reports `rolled_back`.
+
+A failure in steps 2 to 8 reports `failed` or `rolled_back` and blocks that version on the host. The version goes into `/var/lib/opkssh-agent/failed_agent_versions`. To retry it, delete its line from that file. A successful update to a newer version empties the file. Each attempt writes an `agent-update` event into the host's history.
+
+If the agent cannot restore its previous file, it reports `failed` and exits with code 3. Check `/usr/local/sbin/opkssh-agent` on the host by hand.
+
+#### Host requirements
+
+- **OpenSSH 8.1 or newer** with `ssh-keygen -Y`. The agent tests this with a signature it carries. Older hosts keep working, but never update themselves. The dashboard shows `self-update unsupported`. Run the bootstrap again on such a host to update its agent.
+- **The agent's directory belongs to root.** `/usr/local/sbin` must be a real directory owned by root and not writable by group or others. Otherwise the agent defers the update and reports why. The bootstrap warns and names the fix, for example `chown root:root /usr/local/sbin && chmod go-w /usr/local/sbin`.
+- **The unit lets the agent write there.** The systemd unit of the current bootstrap lists `/usr/local/sbin` in `ReadWritePaths`. Units of earlier bootstraps make it read-only. The agent then defers the update too.
+
+A deferred update is no failure. It blocks nothing and sends no Gotify message. The history gets one `agent-update` event per version and reason, not one per night. The dashboard shows `update deferred` until the cause is fixed.
+
+#### Agent sub-labels in the dashboard
+
+When the tracker has a newer agent for a host, the Agent column shows one of these labels next to the version:
+
+| Label | Meaning |
+|-------|---------|
+| `update pending` | The agent updates itself in its next run. |
+| `held back` | `mode` is `paused`, or the host is not a canary. |
+| `update blocked` | The newer agent failed on this host. Delete its line from `failed_agent_versions` to retry. |
+| `update deferred` | The agent cannot write next to its own file. Run the bootstrap on the host again. |
+| `self-update unsupported` | The host's `ssh-keygen` cannot check signatures. |
+| `needs bootstrap` | The agent is older than 1.1.0 and cannot update itself. Run the bootstrap on the host again. |
+
+### Signing keys
+
+`/etc/opkssh-agent/allowed_signers` holds the public keys the agent accepts for its own updates. The bootstrap writes it as root with mode 0644. Its content comes from the tracker image (the release's signer list). The private key never leaves the maintainer's machine. Neither the tracker nor the image holds it.
+
+#### What the signature protects
+
+- An attacker who controls the tracker cannot push their own agent through self-update. Hosts install only files signed with a key in `allowed_signers`.
+- The bootstrap is a different matter. It runs the tracker's script as root. Anyone who controls the tracker and gets a bootstrap run onto a host controls that host. The signature does not change that.
+
+#### A bootstrap run with other keys
+
+A bootstrap run does not replace an `allowed_signers` file with different content. It stops with an error that explains the steps. This prevents a silent key swap through a bootstrap token.
+
+- A non-interactive run with auto-update stops before it changes anything.
+- In the interactive menu, options 1 and 2 (when they may set up the agent) and option 4 stop before any prompt. Report (3), remove auto-update (5) and uninstall (6) still work.
+- If the file differs only inside the agent setup, opkssh may have changed already. The run then goes on without the agent and still reports.
+
+If the change is intended, for example a move to another tracker, remove `/etc/opkssh-agent/allowed_signers` by hand. Then run the bootstrap again.
+
+#### Signer rotation
+
+Each agent carries its own signer list. On its first run after a self-update, the new agent writes that list to `allowed_signers`. It writes only a list that is not empty and in which every line is a valid signer line. No other run touches the file.
+
+A release that changes the signing key is signed with the old key and carries the new list. Hosts take over the new list with that update. A host that did not install that release cannot verify later releases. Its dashboard label shows `update blocked`. Remove its `allowed_signers` by hand and run the bootstrap again.
+
+A key removed from `allowed_signers` by hand stays removed until the next self-update writes the agent's list again.
+
 ### Agent states in the dashboard
 
 | Badge | Meaning |
 |-------|---------|
 | `active` | The agent checked in within `agent.stale_after_days` |
-| `outdated` | The agent script is older than the one this tracker ships. Run the bootstrap on the host again. |
+| `outdated` | The agent script is older than the one this tracker ships. Agents 1.1.0 and later update themselves. The sub-label shows the state. Older agents need a bootstrap run. |
 | `stale` | No check-in for `agent.stale_after_days` days |
 | `revoked` | The agent was revoked |
 | `-` | The host has no agent |
@@ -589,12 +740,19 @@ The **Revoke** button in a row revokes the agent of that host. The agent then ge
 ### Commands on the host
 
 ```bash
-opkssh-agent status       # schedule, last run, blocked versions, token state
+opkssh-agent status       # schedule, last run, blocked versions, expiry, signers, token state
 opkssh-agent run          # run an update check now
 opkssh-agent uninstall    # deregister at the tracker and remove the agent
 ```
 
-`opkssh-agent status` reports `Token: REJECTED` when the tracker no longer accepts the token. On systemd hosts it also lists the timer.
+`opkssh-agent status` reports `Token: REJECTED` when the tracker no longer accepts the token. On systemd hosts it also lists the timer. Agents 1.1.0 and later add these lines:
+
+| Line | Content |
+|------|---------|
+| `Provider exp.` | the expiry of the tracker's provider row, or `unknown` with the reason |
+| `Signers` | the number of keys in `allowed_signers` and whether they match the agent's own list |
+| `Self-update` | `supported`, or `unsupported` when `ssh-keygen -Y` is missing |
+| `Blocked agent` | agent versions in `failed_agent_versions` |
 
 `opkssh-agent uninstall` removes the timer or cron entry, the agent files, the token and the agent log. opkssh itself stays installed. Exit codes:
 
@@ -621,6 +779,8 @@ Without the revoke the tracker refuses the new registration with HTTP 409.
 - The bootstrap URL carries the token as `?token=<id>`. The tracker masks it in its own access log. A reverse proxy in front of the tracker logs the full URL. Mask query strings in the proxy log or keep the token lifetime short.
 - A bootstrap token is not bound to a host. Within its lifetime it can register any hostname. Each use is logged on the token.
 - The agent does not put its token on a command line. curl reads the header from stdin.
+- The agent installs only agent files signed with a key in `/etc/opkssh-agent/allowed_signers`. A compromised tracker cannot push its own agent this way. It can still run code as root on any host where a bootstrap runs. See [Signing keys](#signing-keys).
+- The bootstrap does not replace an `allowed_signers` file with other keys. A different file stops the run, so a bootstrap token cannot swap the signing key silently.
 
 ---
 
@@ -894,8 +1054,10 @@ The tracker can push events to a [Gotify](https://gotify.net) server. Notificati
    enabled = true
    url = "https://gotify.example.com"
    events = ["failed", "rolled_back", "stale", "new_release", "agent_reregistered",
-             "agent_registered"]
+             "agent_registered", "update_summary"]
    cooldown_minutes = 360
+   summary_quiet_minutes = 60
+   summary_max_delay_hours = 6
    ```
 
 3. Pass the token in the environment variable `OPKSSH_GOTIFY_TOKEN`. It takes precedence over `app_token` in `config.toml`, so the token stays out of the file. Copy `.env.gotify.example` to `.env.gotify`, enter the token, and enable the `env_file` lines in `docker-compose.yml`:
@@ -909,16 +1071,25 @@ The tracker can push events to a [Gotify](https://gotify.net) server. Notificati
 
 | Event | Sent when |
 |-------|-----------|
-| `failed` | A host reports status `failed`, from the bootstrap, the agent or `/report` |
-| `rolled_back` | An agent update failed and the agent restored the previous version |
+| `failed` | A host reports status `failed`, from the bootstrap, the agent or `/report`. Also a failed provider expiry change or agent self-update. |
+| `rolled_back` | An agent update failed and the agent restored the previous version. Also a provider expiry change or agent self-update that was undone. |
 | `stale` | An agent has not checked in for `agent.stale_after_days`; sent once until it checks in again |
 | `new_release` | GitHub has an opkssh release newer than the last one announced |
 | `agent_reregistered` | The bootstrap replaced a host's agent or changed its schedule or version |
 | `agent_registered` | A host that already had a deployment record got its first agent |
+| `update_summary` | Hosts reported a new opkssh version or a new agent; one message per batch (see below) |
 
 The same event for the same host is sent once per `cooldown_minutes` (default 360). A host that fails every night therefore sends one message per night, not one per retry. The cooldown is kept in memory and resets on restart. Set it to 0 to send every event.
 
 Each event sends at most 20 messages per hour over all hosts. The tracker drops further messages of that event for the rest of the hour and logs one warning. A dropped message does not start the cooldown of its host.
+
+`update_summary` lists the opkssh version changes hosts reported: updates, downgrades and first installs from the bootstrap. Hosts are grouped by version change, for example `0.20.0 → 0.21.0: 42 hosts`, with up to 30 host names per group. Failed and rolled-back reports appear only as a count, because they have their own messages. The message goes out when no change has come in for `summary_quiet_minutes` (default 60, range 1 to 1440). A nightly batch of agent updates therefore arrives as one message. If changes keep coming in, the message goes out once the oldest change is `summary_max_delay_hours` old (default 6, range 1 to 168). Pending changes are kept in `notify_state.json` and survive a restart. While the event is off, the tracker collects nothing.
+
+Agent self-updates get their own section after the opkssh versions, for example `Agent 1.1.0 → 1.2.0: 40 hosts`. They count for the quiet period and the maximum delay like opkssh changes. Failed and rolled-back self-updates have their own `failed` and `rolled_back` messages. A deferred self-update sends nothing.
+
+Expiry changes and self-updates have their own cooldown per host and their own hourly cap. An opkssh failure and an expiry failure on the same host therefore send two messages.
+
+A config that lists `events` explicitly does not get `update_summary` automatically. Add `"update_summary"` to `events` to receive it.
 
 `url` must start with `https://`. Message priorities per event go into `[notify.gotify.priority]` as integers from 0 to 10. See `config.toml.example` for all keys.
 
@@ -1088,11 +1259,18 @@ No change is required. All new sections have defaults:
 |---------|---------|
 | `[auto_update]` | Update policy: `policy`, `pinned_version`, `min_release_age_days` |
 | `[agent]` | `default_schedule`, `enable_by_default`, `stale_after_days`, `max_requests_per_hour` |
+| `[agent.self_update]` | Agent self-update: `mode` (default `on`), `canary_hosts` |
 | `[rate_limit]` | `bootstrap_requests_per_hour` |
 | `[notify.gotify]` | Gotify notifications, off by default |
 | `[github]` | New keys `api_base`, `download_base`, `raw_base` (mirrors and tests only) |
 
 Without the key `agent.enable_by_default`, the default is `false`. An upgraded 0.9 config therefore sets up no agent in non-interactive bootstrap runs. Add `enable_by_default = true` under `[agent]` to change that. Copy the new sections from `config.toml.example` to see all options.
+
+`deployment.provider.expiry` accepts only `12h`, `24h`, `48h`, `1week`, `oidc` and `oidc_refreshed`. The tracker logs any other value as an error and uses `24h`. This includes `never` and `oidc-refreshed`. The check tool shows the old and the new value in a `WARN` line. See [Provider expiry](#provider-expiry).
+
+`deployment.provider.issuer` and `client_id` go into `/etc/opk/providers` and `agent.conf`. They must not contain whitespace, quotes, backslashes, `#` or control characters. The issuer must be an `https://` URL. The tracker logs an invalid value at startup and keeps it for the OIDC login. New bootstrap tokens and bootstrap scripts get HTTP 503 until you fix it. The check tool reports it as `FAIL provider-identity`.
+
+A `[notify.gotify]` section that lists `events` does not get `update_summary`. Add `"update_summary"` to `events` to receive it.
 
 The environment variable `FORWARDED_ALLOW_IPS` replaces the old implicit trust of `127.0.0.1`. Set it if the tracker runs behind a reverse proxy. See [HTTPS Behind a Reverse Proxy](#https-behind-a-reverse-proxy).
 
@@ -1113,6 +1291,12 @@ The tracker removes expired tokens every hour.
 #### 5. Install the agent on existing hosts
 
 Existing hosts keep working without changes. They get the auto-update agent only when you run a new bootstrap command on them. Choose "Set up auto-update" in the bootstrap dialog, or menu option 4 on the host.
+
+Agents older than 1.1.0 cannot update themselves. The dashboard marks them `needs bootstrap`. Run the bootstrap on those hosts once more. That run installs the current agent, the unit that lets it replace itself, `allowed_signers` and the provider keys in `agent.conf`. Later agent versions then reach the hosts through self-update.
+
+A bootstrap run over an installed agent keeps the agent's schedule unless the token sets one. The dashboard sends the time only if you change the **Daily check time** field. API callers send `schedule` to change it.
+
+The bootstrap warns when `/usr/local/sbin` is not owned by root alone and when `/etc/opk/providers` has no single row for the tracker's provider. It changes nothing in either case. See [Host requirements](#host-requirements) and [What the agent changes](#what-the-agent-changes).
 
 #### 6. Image tags
 

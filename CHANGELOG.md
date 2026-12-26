@@ -30,6 +30,36 @@
 - Docker installs behind a proxy: set `FORWARDED_ALLOW_IPS` to the proxy's
   fixed IP on a shared Docker network. Do not use a Docker gateway address.
   See [HTTPS Behind a Reverse Proxy](README.md#https-behind-a-reverse-proxy).
+- Agents older than 1.1.0 cannot update themselves. Run the bootstrap on
+  those hosts once more. That run installs the current agent, the unit that
+  lets it replace itself, `/etc/opkssh-agent/allowed_signers` and the
+  provider keys in `agent.conf`. The dashboard marks such hosts
+  `needs bootstrap`. Later agent versions reach the hosts without a
+  bootstrap run.
+- A bootstrap re-run keeps the schedule of an installed agent unless the
+  token sets one. The dashboard sends the time only if the admin changed the
+  field. API callers send `schedule` to change it.
+- `[agent.self_update]` defaults to `mode = "on"`. Set `mode = "paused"`
+  before the upgrade to hold agent updates back.
+- Invalid `deployment.provider.issuer` or `client_id` values are logged at
+  startup and kept for the OIDC login. Invalid means whitespace, quotes,
+  backslash, `#` or control characters, or an issuer that is not an
+  `https://` URL. New bootstrap tokens and scripts get HTTP 503 until the
+  value is fixed. `check_migration.py` reports it as `provider-identity`.
+- The bootstrap warns when `/usr/local/sbin` is not owned by root alone.
+  Self-update stays deferred until that is fixed. It also warns when
+  `/etc/opk/providers` has no single row for the tracker's provider. The
+  expiry is then not managed on that host. The bootstrap changes nothing in
+  either case.
+- A `[notify.gotify]` section that lists `events` explicitly does not get the
+  new `update_summary` event. Add `"update_summary"` to `events` to receive
+  it.
+- Allowed values of `deployment.provider.expiry`: `12h`, `24h`, `48h`,
+  `1week`, `oidc`, `oidc_refreshed`. The tracker logs any other value as an
+  error and uses `24h`. This includes `never`. Hosts set up from then on get
+  `24h`. `check_migration.py` shows the old and the new value in a `WARN`
+  line. opkssh rejects the spelling `oidc-refreshed` from its own docs. One
+  unknown value blocks every opkssh login on the host.
 
 ### Added
 - Auto-update agent `opkssh-agent`, installed by the bootstrap. It runs
@@ -74,6 +104,38 @@
   Runs of spaces become one space, and a repeated pattern is written once.
 - The dashboard edit of IP or SSH user locks that field against agent
   check-ins. Clearing the field and saving unlocks it.
+- Gotify event `update_summary`: one message that lists the opkssh version
+  changes hosts reported, grouped by version change. It is sent once no
+  change has come in for `notify.gotify.summary_quiet_minutes` (default 60),
+  at the latest `summary_max_delay_hours` (default 6) after the first
+  change. A nightly batch of updates becomes one message.
+- Managed provider expiry. Admins set the expiry of the tracker's provider
+  row in `/etc/opk/providers` globally, per group or per host in the
+  dashboard. The most specific level wins. Agents apply it in their nightly
+  run and keep owner and mode of the file. A failed check restores the
+  previous file. Settings live in `data/opk_settings.json`. Changes write
+  `expiry-setting` and `expiry` history events.
+- Dashboard: an `Expiry` header chip, an expiry select per group in Manage
+  Groups and an Expiry column. A click on a cell sets the host's value. The
+  cell shows `24h → 1week (pending)` until the agent applied the change.
+- Agent self-update with signature check. The image carries the agent
+  signed with the release key. Hosts verify the SHA-256, the signature
+  (`ssh-keygen -Y verify`), `bash -n`, the version line and a self-test
+  before they install it. A failed check after the install restores the
+  previous agent. Failed versions are blocked in
+  `/var/lib/opkssh-agent/failed_agent_versions`.
+- `[agent.self_update]` with `mode` (`on`, `canary`, `paused`) and
+  `canary_hosts`.
+- `opkssh-agent --self-test CONF_DIR`. `opkssh-agent status` shows the
+  provider expiry, the signer list, self-update support and blocked agent
+  versions.
+- Agent sub-labels in the dashboard: `update pending`, `held back`,
+  `update blocked`, `update deferred`, `self-update unsupported` and
+  `needs bootstrap`.
+- Gotify `failed` and `rolled_back` messages for failed provider expiry
+  changes and agent self-updates. A deferred self-update sends nothing.
+- `update_summary` lists successful agent self-updates in their own
+  section, for example `Agent 1.1.0 → 1.2.0: 40 hosts`.
 
 ### Changed
 - `server/main.py` is split into modules (`settings`, `stores/`, `routes/`,
@@ -162,6 +224,13 @@
 - State-changing dashboard requests need the header
   `X-Requested-With: opkssh-dashboard`. Cross-site requests are refused.
 - Bootstrap tokens in query strings are masked in the access log.
+- Agent files are signed with an SSH key that stays on the maintainer's
+  machine. Every host checks the signature against its own
+  `allowed_signers` before it installs an agent. A compromised tracker
+  cannot push its own agent this way. A bootstrap run still executes the
+  tracker's script as root.
+- The bootstrap does not replace an `allowed_signers` file that holds other
+  keys. It stops and explains the manual steps.
 
 ## [0.9.0] - 2026-06-01
 
