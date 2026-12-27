@@ -1,65 +1,68 @@
 # Changelog
 
-## [Unreleased]
+## [0.10.0] - 2026-12-27
 
 ### Upgrade notes
-- No config change is required. The new sections `[auto_update]`, `[agent]`,
-  `[rate_limit]` and `[notify.gotify]` have defaults. Without
-  `agent.enable_by_default` the default is `false`, so non-interactive
-  bootstrap runs set up no agent until you add the key.
-- Check the data before the upgrade with the tool in the image:
-  `docker run --rm -v <copy>:/check ghcr.io/basti-fantasti/opkssh-tracker:0.10.0 python tools/check_migration.py --data /check/data --config /check/config.toml`.
-  Run it on a copy of the data directory and `config.toml`. Fix every `FAIL`
-  line first.
+Follow [Upgrading from 0.9 to 0.10](README.md#upgrading-from-09-to-010)
+step by step. It has the backup, the check, a table of every changed
+setting and the rollback. In short:
+- Back up `data`, `config.toml` and the compose file as root.
+  `encryption.key` is readable by root only.
+- Run `tools/check_migration.py` from the 0.10.0 image on a copy of the
+  installation. Fix every `FAIL` line first. Pass `BOOTSTRAP_ENCRYPTION_KEY`
+  to the check if your compose file sets it.
+- A `config.toml` that does not parse stops the tracker. So does a missing
+  one under Docker, which mounts an empty directory in its place. 0.9 ran on
+  built-in defaults in both cases, including basic auth with
+  `admin` / `changeme`.
+- `deployment.provider.expiry` accepts only `12h`, `24h`, `48h`, `1week`,
+  `oidc` and `oidc_refreshed`. Other values, `never` and `oidc-refreshed`
+  included, are logged and replaced with `24h`. opkssh rejects
+  `oidc-refreshed` and then refuses every login on the host.
+- Invalid `deployment.provider.issuer` or `client_id` values make new
+  bootstrap tokens and scripts return HTTP 503. The OIDC login keeps the
+  value.
+- `bootstrap.token_expiry_hours` outside 1 to 24 becomes 1.
+  `bootstrap.enable_https_only = true` and `bootstrap.max_tokens_per_hour`
+  are now enforced. 0.9 ignored both.
+- `auto_update.policy` defaults to `latest`. The bootstrap installs only
+  releases the tracker verified. With `paused`, or an invalid policy, it
+  installs no new host. The tracker needs outbound HTTPS to
+  `api.github.com` and `raw.githubusercontent.com`.
+- Without `agent.enable_by_default` the default is `false`: bootstrap
+  scripts install no agent unless asked. `config.toml.example` sets it to
+  `true`.
+- A `[notify.gotify]` section that lists `events` does not get the new
+  `update_summary` event. Add it to `events` to receive it.
+- `FORWARDED_ALLOW_IPS` unset now trusts no proxy. 0.9 trusted
+  `127.0.0.1`. Set it if the tracker runs without Docker behind a proxy on
+  the same host, or uses `network_mode: host`.
+- API clients: state-changing dashboard endpoints need the header
+  `X-Requested-With: opkssh-dashboard`. Invalid report values get HTTP 422,
+  invalid `/ssh-config` parameters HTTP 400. `DELETE /reports/{hostname}`
+  also deletes the host's history and revokes its agent.
+- Use `update-ssh-config.sh` from this release. The 0.9 copy writes an HTTP
+  error body into `~/.ssh/config`.
+- Data files are written with mode 0600. Backup jobs that read `data` must
+  run as root.
 - In basic auth mode, bootstrap scripts from 0.9 contained the admin
   password in plain text. Change `auth.password` after the upgrade.
 - Create new bootstrap commands. 0.10 rejects the JWT that 0.9 scripts
   carried in OIDC mode, so those scripts cannot report. Non-interactive
   tokens from 0.9 without an SSH user set `default_principal` as the user
   of every host.
-- Existing hosts keep working. They get the auto-update agent only when the
-  bootstrap runs on them again. Until then the dashboard shows `-` in the
-  Agent column.
-- The tracker trusts `X-Forwarded-For` and `X-Forwarded-Proto` only from the
-  addresses in `FORWARDED_ALLOW_IPS`. Unset, it trusts no proxy. Earlier
-  versions trusted `127.0.0.1` by default.
-- Installs without Docker behind nginx on the same host must set
-  `FORWARDED_ALLOW_IPS=127.0.0.1`. Otherwise the OIDC logout sends users back
-  to an `http` URL instead of `https`. The token usage log then also shows
-  `127.0.0.1` as the client address.
-- Docker installs behind a proxy: set `FORWARDED_ALLOW_IPS` to the proxy's
-  fixed IP on a shared Docker network. Do not use a Docker gateway address.
-  See [HTTPS Behind a Reverse Proxy](README.md#https-behind-a-reverse-proxy).
-- Agents older than 1.1.0 cannot update themselves. Run the bootstrap on
-  those hosts once more. That run installs the current agent, the unit that
-  lets it replace itself, `/etc/opkssh-agent/allowed_signers` and the
-  provider keys in `agent.conf`. The dashboard marks such hosts
-  `needs bootstrap`. Later agent versions reach the hosts without a
-  bootstrap run.
+- Existing hosts keep working, and the upgrade changes nothing on them. They
+  get the auto-update agent only when the bootstrap runs on them again.
+  Until then the dashboard shows `-` in the Agent column.
+- Agents older than 1.1.0 (pre-release builds of 0.10) cannot update
+  themselves. The dashboard marks them `needs bootstrap`. Run the bootstrap
+  on those hosts once more.
 - A bootstrap re-run keeps the schedule of an installed agent unless the
-  token sets one. The dashboard sends the time only if the admin changed the
-  field. API callers send `schedule` to change it.
-- `[agent.self_update]` defaults to `mode = "on"`. Set `mode = "paused"`
-  before the upgrade to hold agent updates back.
-- Invalid `deployment.provider.issuer` or `client_id` values are logged at
-  startup and kept for the OIDC login. Invalid means whitespace, quotes,
-  backslash, `#` or control characters, or an issuer that is not an
-  `https://` URL. New bootstrap tokens and scripts get HTTP 503 until the
-  value is fixed. `check_migration.py` reports it as `provider-identity`.
-- The bootstrap warns when `/usr/local/sbin` is not owned by root alone.
-  Self-update stays deferred until that is fixed. It also warns when
-  `/etc/opk/providers` has no single row for the tracker's provider. The
-  expiry is then not managed on that host. The bootstrap changes nothing in
-  either case.
-- A `[notify.gotify]` section that lists `events` explicitly does not get the
-  new `update_summary` event. Add `"update_summary"` to `events` to receive
-  it.
-- Allowed values of `deployment.provider.expiry`: `12h`, `24h`, `48h`,
-  `1week`, `oidc`, `oidc_refreshed`. The tracker logs any other value as an
-  error and uses `24h`. This includes `never`. Hosts set up from then on get
-  `24h`. `check_migration.py` shows the old and the new value in a `WARN`
-  line. opkssh rejects the spelling `oidc-refreshed` from its own docs. One
-  unknown value blocks every opkssh login on the host.
+  token sets one.
+- The bootstrap warns when `/usr/local/sbin` is not owned by root alone, or
+  when `/etc/opk/providers` has no single row for the tracker's provider.
+  Self-update or the managed expiry stay off on that host until it is
+  fixed. The bootstrap changes nothing in either case.
 
 ### Added
 - Auto-update agent `opkssh-agent`, installed by the bootstrap. It runs
@@ -147,8 +150,9 @@
 - The dashboard shows times in the browser's time zone. The tooltip adds
   the UTC time.
 - Timestamps without a UTC offset, as 0.9 wrote them, are read as UTC.
-  A 0.9 container that ran with a non-UTC `TZ` gets its old token expiries
-  shifted by that offset. This is harmless: those tokens expired long ago.
+  If 0.9 ran with a non-UTC `TZ`, the times 0.9 set itself shift by that
+  offset: token usage, history events and report times without a client
+  timestamp. A host's report time is correct again after its next report.
 - The `# Generated:` header of `/ssh-config` and of the bootstrap script
   shows UTC, for example `2026-01-01 12:05:09 UTC`. `/health` returns its
   `timestamp` in UTC with an offset.
@@ -164,6 +168,16 @@
   deprecated `@app.on_event`. Background tasks are cancelled on shutdown.
 
 ### Fixed
+- `update-ssh-config.sh` checks the HTTP status of `/ssh-config`. Before, an
+  error response such as HTTP 400 ended up in the managed section of
+  `~/.ssh/config`.
+- The deployment table fits on screens from 1470 px wide. The Agent and
+  Expiry cells use two lines, and long hostnames wrap at their dots. Before,
+  the Expiry and OS columns could sit hidden under the Actions column and
+  the agent label was cut off. A shade at the right edge marks hidden
+  columns on narrower screens.
+- The stylesheet URL carries a hash of its content. Browsers load the new
+  stylesheet after an upgrade instead of a cached old one.
 - Reports now write deployment history events. Before, the history stayed
   empty.
 - The bootstrap's ERR trap was disabled before `main` ran, so failures were

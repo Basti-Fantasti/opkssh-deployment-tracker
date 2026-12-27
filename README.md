@@ -458,9 +458,9 @@ Endpoints for hosts and scripts:
 An agent token acts only for its own hostname. Host tokens are refused on admin endpoints, and admin credentials are refused on `/api/agent/*`.
 
 State-changing dashboard endpoints require the header `X-Requested-With: opkssh-dashboard`.
-This covers `PATCH /reports/{hostname}`, `DELETE /reports`, `POST /api/bootstrap-token`, `PUT` and `DELETE /api/groups/{name}`, `POST /api/agents/{id}/revoke` and `POST /api/notify/test`.
+This covers `PATCH /reports/{hostname}`, `DELETE /reports`, `POST /api/bootstrap-token`, `PUT` and `DELETE /api/groups/{name}`, `POST /api/agents/{id}/revoke`, `POST /api/notify/test` and `PUT /api/settings/expiry/...`.
 Requests without it get 403.
-`POST /report` and `DELETE /reports/{hostname}` work without the header, so the shell scripts are unaffected.
+`POST /report` and `DELETE /reports/{hostname}` work without the header, so the shell scripts need no change for it.
 On these two routes, a request without the header is refused if it carries the session cookie or an `Origin` or `Referer` from another host.
 Swagger "Try it out" at `/docs` does not send the header, so the dashboard endpoints above answer 403 there.
 Add the header when you call the other endpoints from your own scripts:
@@ -1231,54 +1231,119 @@ docker exec -it opkssh-tracker python -c "import httpx; print(httpx.get('https:/
 
 ### Upgrading from 0.9 to 0.10
 
-Version 0.10 reads the data files and the `config.toml` of 0.9 without conversion. Deployments, groups, history and `encryption.key` keep their content. Timestamps that 0.9 wrote without a time zone are read as UTC. The tracker adds `agent_tokens.json`, `notify_state.json` and `release_pins.json` to the data directory.
+Version 0.10 reads the data files of 0.9 without conversion. Deployments, groups, history and `encryption.key` keep their content. Timestamps that 0.9 wrote without a time zone are read as UTC. The tracker adds `agent_tokens.json`, `notify_state.json`, `release_pins.json` and `opk_settings.json` to the data directory.
 
-#### 1. Check your data before the upgrade
+Most installations need no change to `config.toml`. The new validation and some settings that 0.9 ignored can still change the behaviour of an existing installation. Work through the steps below in order. Steps 1 to 3 happen before the switch, while 0.9 keeps running.
 
-The image contains a check tool. It copies the data directory and `config.toml` into its own temporary directory and runs every check on that copy. Run it on a copy of your installation with the image you are about to deploy:
+#### 1. Back up the installation
+
+Stop the tracker and copy the whole installation as root. `encryption.key` is readable by root only, so a copy as a normal user misses it. Include `.env` if your compose file reads variables from it.
 
 ```bash
 docker compose down
-mkdir -p /tmp/tracker-copy
-cp -a data config.toml /tmp/tracker-copy/
-docker compose up -d          # the old version runs on while you check
-docker run --rm -v /tmp/tracker-copy:/check ghcr.io/basti-fantasti/opkssh-tracker:0.10.0 \
-  python tools/check_migration.py --data /check/data --config /check/config.toml
-rm -rf /tmp/tracker-copy      # the copy holds encryption.key and host data
+sudo tar czf tracker-backup-pre-0.10-$(date +%F).tar.gz data config.toml docker-compose.yml  # add .env if present
+docker compose up -d          # 0.9 runs on while you check
 ```
 
-Each check prints one line with `OK`, `WARN` or `FAIL`. The exit code is 1 when at least one check fails. The tool prints no secrets. Add `--quiet-hosts` to hide hostnames and IPs. Fix every `FAIL` before you switch to 0.10. A common one is a host record whose alias, IP or user fails validation: correct it in the dashboard.
+The archive contains `encryption.key` and, in basic mode, the admin password. Store it like a secret. This archive is your way back to 0.9 (see [Rollback to 0.9](#rollback-to-09)).
 
-Back up the whole `data` directory before the upgrade. See [Backup and restore](#server-management).
+#### 2. Run the check tool on a copy
 
-#### 2. Configuration
+The image contains a check tool. It copies the data directory and `config.toml` into its own temporary directory and runs every check on that copy. Run it with the image you are about to deploy:
 
-No change is required. All new sections have defaults:
+```bash
+sudo mkdir -p /tmp/tracker-copy
+sudo cp -a data config.toml /tmp/tracker-copy/
+sudo docker run --rm -v /tmp/tracker-copy:/check ghcr.io/basti-fantasti/opkssh-tracker:0.10.0 \
+  python tools/check_migration.py --data /check/data --config /check/config.toml
+sudo rm -rf /tmp/tracker-copy  # the copy holds encryption.key and host data
+```
 
-| Section | Purpose |
-|---------|---------|
-| `[auto_update]` | Update policy: `policy`, `pinned_version`, `min_release_age_days` |
-| `[agent]` | `default_schedule`, `enable_by_default`, `stale_after_days`, `max_requests_per_hour` |
-| `[agent.self_update]` | Agent self-update: `mode` (default `on`), `canary_hosts` |
-| `[rate_limit]` | `bootstrap_requests_per_hour` |
-| `[notify.gotify]` | Gotify notifications, off by default |
-| `[github]` | New keys `api_base`, `download_base`, `raw_base` (mirrors and tests only) |
+If your compose file sets `BOOTSTRAP_ENCRYPTION_KEY`, pass the same value to the check. Add `--env-file .env` to `docker run` if the value comes from `.env`. Otherwise export it and use `sudo --preserve-env=BOOTSTRAP_ENCRYPTION_KEY docker run -e BOOTSTRAP_ENCRYPTION_KEY ...`. A plain `sudo` drops exported variables. Without the key the tool reports `WARN encryption-key`, and `FAIL token-decrypt` if stored tokens carry credentials. The line `env` names the variables the check saw.
 
-Without the key `agent.enable_by_default`, the default is `false`. An upgraded 0.9 config therefore sets up no agent in non-interactive bootstrap runs. Add `enable_by_default = true` under `[agent]` to change that. Copy the new sections from `config.toml.example` to see all options.
+Each check prints one line with `OK`, `WARN` or `FAIL`. The exit code is 1 when at least one check fails. The tool prints no secrets. Add `--quiet-hosts` to hide hostnames and IPs.
 
-`deployment.provider.expiry` accepts only `12h`, `24h`, `48h`, `1week`, `oidc` and `oidc_refreshed`. The tracker logs any other value as an error and uses `24h`. This includes `never` and `oidc-refreshed`. The check tool shows the old and the new value in a `WARN` line. See [Provider expiry](#provider-expiry).
+Fix every `FAIL` before you switch to 0.10:
 
-`deployment.provider.issuer` and `client_id` go into `/etc/opk/providers` and `agent.conf`. They must not contain whitespace, quotes, backslashes, `#` or control characters. The issuer must be an `https://` URL. The tracker logs an invalid value at startup and keeps it for the OIDC login. New bootstrap tokens and bootstrap scripts get HTTP 503 until you fix it. The check tool reports it as `FAIL provider-identity`.
+| Check | Meaning | Fix |
+|-------|---------|-----|
+| (tool exits with `--config ... is not a file`) | `config.toml` on the host is a directory. Docker creates one when the file to mount is missing, and 0.9 then ran on built-in defaults. 0.10 refuses to start. | Remove the directory, create the file from `config.toml.example` and review every setting. |
+| `config` | `config.toml` is not valid TOML. 0.9 ran on built-in defaults in this case, which includes basic auth with `admin` / `changeme`. 0.10 refuses to start. | Fix the syntax. Then review every setting, because 0.9 ignored the file until now. |
+| `config-constraints` | `bootstrap.token_expiry_hours` is not an integer from 1 to 24, or `bootstrap.enable_https_only` is not `true` or `false`. 0.10 would use `1` and `false`. | Set a valid value. |
+| `config-validation`, `config-values` | A value the new validation rejects, or `auth.password` is still `changeme` in basic mode. The line names the key. | Set a valid value or a new password. |
+| `provider-identity` | `deployment.provider.issuer` or `client_id` contains whitespace, quotes, a backslash, `#` or control characters, or the issuer is not an `https://` URL. 0.10 answers HTTP 503 to new bootstrap tokens and scripts. | Correct the value. The OIDC login keeps working either way. |
+| `ssh-config` | A host record whose hostname, alias, IP or user fails validation or has surrounding whitespace. `/ssh-config` would skip it. | Correct the record in the 0.9 dashboard. |
+| Any other check | A data file does not load, a value or record is not kept, or 0.10 does not start on the copy. | Restore the file from a backup, or open an issue with the tool output. |
 
-A `[notify.gotify]` section that lists `events` does not get `update_summary`. Add `"update_summary"` to `events` to receive it.
+Read every `WARN` line as well. `provider-expiry` shows a value that 0.10 replaces with `24h`. `agent-default` says whether bootstrap scripts install the agent.
 
-The environment variable `FORWARDED_ALLOW_IPS` replaces the old implicit trust of `127.0.0.1`. Set it if the tracker runs behind a reverse proxy. See [HTTPS Behind a Reverse Proxy](#https-behind-a-reverse-proxy).
+#### 3. Review the configuration
 
-#### 3. Change the admin password (basic mode)
+Go through this table with your `config.toml` and your compose file. Each row is a change in behaviour that the check tool does not report as `FAIL`.
+
+| What | 0.9 | 0.10 | Action |
+|------|-----|------|--------|
+| `config.toml` missing on the host | Docker mounts an empty directory, 0.9 runs on defaults | The tracker exits with an error and restarts in a loop | Make sure the file exists before `docker compose up`. |
+| `deployment.provider.expiry` | Any value was written to new hosts | Only `12h`, `24h`, `48h`, `1week`, `oidc`, `oidc_refreshed`. Anything else, `never` and `oidc-refreshed` included, is logged and replaced with `24h`. | Set one of the six values. opkssh rejects `oidc-refreshed` and then refuses every login on the host. |
+| `auto_update.policy` | Not present | Default `latest`. An invalid value counts as `paused`. | Read [Installs depend on the update policy](#installs-depend-on-the-update-policy). With `paused`, the bootstrap installs no new host. |
+| `agent.enable_by_default` | Not present | `false` when the key is missing: bootstrap scripts install no agent unless the dialog asks for one | Keep it unset for the 0.9 behaviour. `config.toml.example` sets it to `true`: do not copy its `[agent]` section unchanged. |
+| `agent.self_update.mode` | Not present | Default `on` | No action. 0.9 hosts have no agent. Set `paused` to hold agent updates back later. |
+| `bootstrap.enable_https_only = true` | Ignored | Enforced: token creation returns HTTP 400 unless the tracker URL starts with `https://` | Open the dashboard over `https://`, or set the key to `false`. |
+| `bootstrap.max_tokens_per_hour` | Ignored | Enforced per admin user (default 10). In basic mode all admins share one user name and one budget. More requests get HTTP 429. | Raise it if scripts create tokens. |
+| `rate_limit.bootstrap_requests_per_hour` | Not present | 300 requests per hour to `/api/agent/*` per bootstrap token. One bootstrap run makes about 3 to 5 requests. | Raise it before you run one token on more than about 60 hosts within an hour. |
+| `[notify.gotify] events` | Not present | A section that lists `events` does not get the new `update_summary` event | Add `"update_summary"` to `events` to receive it. |
+| `FORWARDED_ALLOW_IPS` (environment) | Unset meant: trust forwarded headers from `127.0.0.1` | Unset means: trust no proxy | Set it if the tracker runs without Docker behind a proxy on the same host, or uses `network_mode: host`. See [HTTPS Behind a Reverse Proxy](#https-behind-a-reverse-proxy). Docker installs with a bridge network see no change. |
+| Unknown keys | Ignored silently | Logged as a warning in `[auto_update]`, `[agent]`, `[bootstrap]`, `[rate_limit]`, `[github]` and `[notify.gotify]` | Fix the typo the log names. |
+
+##### Installs depend on the update policy
+
+0.9 let each host download the newest opkssh release from GitHub. In 0.10 the tracker picks the version and supplies the SHA-256 of the binary and of the installer script. The bootstrap installs only what the tracker verified.
+
+- `latest`: new hosts get the newest release that is at least `min_release_age_days` old (default 3). A release from yesterday is not installed yet.
+- `pinned`: new hosts get `pinned_version`.
+- `paused`, or an invalid policy: the bootstrap installs no new host. It stops with "Tracker update policy is paused".
+
+The tracker container needs outbound HTTPS to `api.github.com` and `raw.githubusercontent.com`. Without the second host the bootstrap stops with "The tracker could not fetch and pin install-linux.sh" (reason `installer_unavailable`).
+
+##### API clients and scripts
+
+Check every script or tool that calls the tracker API:
+
+- State-changing dashboard endpoints require the header `X-Requested-With: opkssh-dashboard`. Requests without it get HTTP 403. See [API Documentation](#api-documentation) for the list of endpoints.
+- In OIDC mode the admin API accepts only a browser session. The JWT that 0.9 bootstrap scripts carried is refused.
+- `POST /report` and `PATCH /reports/{hostname}` reject invalid values with HTTP 422. Examples: a user like `user@domain`, an alias with characters outside letters, digits, `.`, `_` and `-`, or an invalid IP.
+- `GET /ssh-config` returns HTTP 400 for an `identity_file` with spaces or quotes and for a `prefix` outside letters, digits, `.`, `_` and `-`.
+- `DELETE /reports/{hostname}` also deletes the host's history and revokes its agent. `DELETE /reports` clears all history and revokes every agent.
+- A reverse proxy that allows only some paths for host networks must also allow `/api/agent/*`. The 0.10 bootstrap reports there instead of `/report`.
+
+`deploy-opkssh.sh`, `report-opkssh.sh` and `update-ssh-config.sh` keep working in basic and none mode. Use the copies from this release: `update-ssh-config.sh` from 0.9 writes an HTTP error body into `~/.ssh/config`. The image serves them at `/api/scripts/{name}`, and the companion repository has them in `deployment-scripts/`. Hosts that run `report-opkssh.sh` from cron with values 0.10 rejects get HTTP 422 on every run. Correct the values on those hosts.
+
+##### Data files
+
+0.10 writes every data file with mode 0600 through a temporary file and a rename. Consequences:
+
+- Backup or monitoring jobs that read `data/` as a user other than root fail after the first write. Run them as root.
+- The tracker needs write access to the `data` directory itself. Mount the directory, not single files.
+
+#### 4. Switch to 0.10
+
+Change the image tag in `docker-compose.yml` to `ghcr.io/basti-fantasti/opkssh-tracker:0.10.0`, then:
+
+```bash
+docker compose pull
+docker compose up -d
+docker compose logs --tail 100 opkssh-tracker
+```
+
+The log must show `Loaded configuration from` and no line with `ERROR`. Each `Invalid ...` line names a key and the value 0.10 uses instead. For `issuer` and `client_id` the value is kept and bootstrap tokens are refused. Fix the key and restart. In `curl -s https://tracker.example.com/health` the field `version` must be `0.10.0`.
+
+The 0.9 compose file sets `start_period: 5s` in the healthcheck. Raise it to `30s`, which the 0.10 image also uses.
+
+#### 5. Change the admin password (basic mode)
 
 In basic auth mode, bootstrap scripts generated by 0.9 contained the admin password in plain text. Each host that ran such a script may still hold a copy, for example in a shell history, a log or a saved script. Change `auth.password` in `config.toml` after the upgrade and restart the tracker. Scripts generated by 0.10 contain no credentials.
 
-#### 4. Create new bootstrap commands
+#### 6. Create new bootstrap commands
 
 Do not reuse bootstrap commands created with 0.9. Create new ones in the dashboard:
 
@@ -1286,21 +1351,35 @@ Do not reuse bootstrap commands created with 0.9. Create new ones in the dashboa
 - Non-interactive tokens from 0.9 without an SSH user set `deployment.default_principal` (usually `root`) as the user of every host they run on.
 - Tokens from 0.9 carry no auto-update setting.
 
-The tracker removes expired tokens every hour.
+#### 7. Install the agent on existing hosts
 
-#### 5. Install the agent on existing hosts
+The upgrade changes nothing on the hosts. The tracker does not contact them, and hosts set up by 0.9 have no agent. The Agent column shows `-` for them.
 
-Existing hosts keep working without changes. They get the auto-update agent only when you run a new bootstrap command on them. Choose "Set up auto-update" in the bootstrap dialog, or menu option 4 on the host.
-
-Agents older than 1.1.0 cannot update themselves. The dashboard marks them `needs bootstrap`. Run the bootstrap on those hosts once more. That run installs the current agent, the unit that lets it replace itself, `allowed_signers` and the provider keys in `agent.conf`. Later agent versions then reach the hosts through self-update.
+A host gets the auto-update agent when you run a new bootstrap command on it. Choose "Set up auto-update" in the bootstrap dialog, or menu option 4 on the host. Before the first run, decide on the update policy (step 3): the agent installs the target version in its first nightly run.
 
 A bootstrap run over an installed agent keeps the agent's schedule unless the token sets one. The dashboard sends the time only if you change the **Daily check time** field. API callers send `schedule` to change it.
 
 The bootstrap warns when `/usr/local/sbin` is not owned by root alone and when `/etc/opk/providers` has no single row for the tracker's provider. It changes nothing in either case. See [Host requirements](#host-requirements) and [What the agent changes](#what-the-agent-changes).
 
-#### 6. Image tags
+#### 8. Image tags
 
 `ghcr.io/basti-fantasti/opkssh-tracker:latest` points at the newest release. To stay on one version, use its tag, for example `:0.10.0`.
+
+#### Rollback to 0.9
+
+Restore the backup from step 1. Then pin the 0.9 image, because `latest` now points at 0.10:
+
+```bash
+docker compose down
+sudo rm -rf data config.toml docker-compose.yml
+sudo tar xzf tracker-backup-pre-0.10-<date>.tar.gz
+# in docker-compose.yml: image: ghcr.io/basti-fantasti/opkssh-tracker:0.9.0
+docker compose up -d
+```
+
+Everything 0.10 recorded after the switch is lost: reports, history, groups changed in the dashboard and agent registrations. Hosts that got an agent under 0.10 keep it. Their check-ins fail against 0.9 and they change nothing. Remove the agent there with `opkssh-agent uninstall`.
+
+Starting 0.9 on the data that 0.10 wrote also works in most cases, but 0.9 cannot use bootstrap tokens created by 0.10.
 
 ### Migration from v0.7.x to v0.8.x (Authentication Changes)
 
@@ -1468,7 +1547,7 @@ The dashboard behaves differently when you clear a field.
 It sends only `<field>_locked: false`, so the stored value stays until the host reports.
 
 ### `DELETE /reports/{hostname}`
-Delete a deployment report.
+Delete a deployment report and its history, and revoke the host's auto-update agent.
 
 **Requires authentication if enabled.**
 
@@ -1507,7 +1586,7 @@ List all groups with deployment counts and colors.
 ### `PUT /api/groups/{name}`
 Rename a group or update its color/description.
 
-**Requires authentication if enabled.**
+**Requires authentication if enabled** and the header `X-Requested-With: opkssh-dashboard`.
 
 **Request body:**
 ```json
@@ -1521,7 +1600,7 @@ Rename a group or update its color/description.
 ### `DELETE /api/groups/{name}`
 Delete a group. Associated deployments become "Ungrouped".
 
-**Requires authentication if enabled.**
+**Requires authentication if enabled** and the header `X-Requested-With: opkssh-dashboard`.
 
 ### `GET /health`
 Health check endpoint (no authentication required).

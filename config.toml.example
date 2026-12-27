@@ -225,7 +225,8 @@ default_schedule = "03:00"
 # Pre-tick "Set up auto-update" in the bootstrap dialog; also the default for
 # non-interactive bootstrap runs. Without this key the default is false, so a
 # config.toml from before the agent existed keeps working as it did. New
-# installs that copy this file get the agent.
+# installs that copy this file get the agent. Upgrading from 0.9: do not copy
+# this line into your config.toml unless you want the agent by default.
 enable_by_default = true
 
 # Mark an agent as stale when it has not checked in for this many days
