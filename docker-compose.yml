@@ -1,23 +1,52 @@
+# opkssh Deployment Tracker
+#
+# Usage:
+#   cp config.toml.example config.toml   # then edit it
+#   mkdir -p data
+#   docker-compose up -d
+
 services:
   opkssh-tracker:
+    # "latest" follows each release. Use a version tag such as 0.10.0 to stay
+    # on one release.
     image: ghcr.io/basti-fantasti/opkssh-tracker:latest
     container_name: opkssh-tracker
     restart: unless-stopped
     ports:
       - "8080:8080"
     volumes:
-      # Persistent data storage
+      # Persistent data: deployments, tokens, history and encryption.key.
+      # Back up the whole directory as one unit.
       - ./data:/data
       # Configuration file (create from config.toml.example)
       - ./config.toml:/app/config.toml:ro
+    # Optional: Gotify token from a file outside config.toml.
+    # Copy .env.gotify.example to .env.gotify and enter the token first.
+    # env_file:
+    #   - .env.gotify
     environment:
       - DATA_DIR=/data
+      # Optional: encryption key for bootstrap tokens. Without it the tracker
+      # creates /data/encryption.key on first start.
+      # - BOOTSTRAP_ENCRYPTION_KEY=your-key-here
+      # Optional: GitHub API token for higher rate limits.
+      # - GITHUB_API_TOKEN=your-token-here
+      # Optional, behind a reverse proxy: the proxy's address. The tracker
+      # then takes the client address from X-Forwarded-For and the scheme
+      # (https) from X-Forwarded-Proto on connections from that address.
+      # Without it the tracker logs the proxy as the client, and the OIDC
+      # logout redirects to an http URL. Use the proxy's fixed IP on a
+      # Docker network shared with the tracker, exactly as the tracker logs
+      # it. Never a Docker gateway address: connections to a published port
+      # arrive from the gateway, so every client would be trusted. Several
+      # addresses are separated by commas. Unset, no proxy is trusted.
+      # - FORWARDED_ALLOW_IPS=172.30.0.10
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health')"]
       interval: 30s
       timeout: 3s
       retries: 3
-      start_period: 5s
+      start_period: 30s
     networks:
       - opkssh-network
 

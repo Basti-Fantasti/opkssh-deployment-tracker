@@ -1,5 +1,251 @@
 # Changelog
 
+## [0.10.0] - 2026-12-27
+
+### Upgrade notes
+Follow [Upgrading from 0.9 to 0.10](README.md#upgrading-from-09-to-010)
+step by step. It has the backup, the check, a table of every changed
+setting and the rollback. In short:
+- Back up `data`, `config.toml` and the compose file as root.
+  `encryption.key` is readable by root only.
+- Run `tools/check_migration.py` from the 0.10.0 image on a copy of the
+  installation. Fix every `FAIL` line first. Pass `BOOTSTRAP_ENCRYPTION_KEY`
+  to the check if your compose file sets it.
+- A `config.toml` that does not parse stops the tracker. So does a missing
+  one under Docker, which mounts an empty directory in its place. 0.9 ran on
+  built-in defaults in both cases, including basic auth with
+  `admin` / `changeme`.
+- `deployment.provider.expiry` accepts only `12h`, `24h`, `48h`, `1week`,
+  `oidc` and `oidc_refreshed`. Other values, `never` and `oidc-refreshed`
+  included, are logged and replaced with `24h`. opkssh rejects
+  `oidc-refreshed` and then refuses every login on the host.
+- Invalid `deployment.provider.issuer` or `client_id` values make new
+  bootstrap tokens and scripts return HTTP 503. The OIDC login keeps the
+  value.
+- `bootstrap.token_expiry_hours` outside 1 to 24 becomes 1.
+  `bootstrap.enable_https_only = true` and `bootstrap.max_tokens_per_hour`
+  are now enforced. 0.9 ignored both.
+- `auto_update.policy` defaults to `latest`. The bootstrap installs only
+  releases the tracker verified. With `paused`, or an invalid policy, it
+  installs no new host. The tracker needs outbound HTTPS to
+  `api.github.com` and `raw.githubusercontent.com`.
+- Without `agent.enable_by_default` the default is `false`: bootstrap
+  scripts install no agent unless asked. `config.toml.example` sets it to
+  `true`.
+- A `[notify.gotify]` section that lists `events` does not get the new
+  `update_summary` event. Add it to `events` to receive it.
+- `FORWARDED_ALLOW_IPS` unset now trusts no proxy. 0.9 trusted
+  `127.0.0.1`. Set it if the tracker runs without Docker behind a proxy on
+  the same host, or uses `network_mode: host`.
+- API clients: state-changing dashboard endpoints need the header
+  `X-Requested-With: opkssh-dashboard`. Invalid report values get HTTP 422,
+  invalid `/ssh-config` parameters HTTP 400. `DELETE /reports/{hostname}`
+  also deletes the host's history and revokes its agent.
+- Use `update-ssh-config.sh` from this release. The 0.9 copy writes an HTTP
+  error body into `~/.ssh/config`.
+- Data files are written with mode 0600. Backup jobs that read `data` must
+  run as root.
+- In basic auth mode, bootstrap scripts from 0.9 contained the admin
+  password in plain text. Change `auth.password` after the upgrade.
+- Create new bootstrap commands. 0.10 rejects the JWT that 0.9 scripts
+  carried in OIDC mode, so those scripts cannot report. Non-interactive
+  tokens from 0.9 without an SSH user set `default_principal` as the user
+  of every host.
+- Existing hosts keep working, and the upgrade changes nothing on them. They
+  get the auto-update agent only when the bootstrap runs on them again.
+  Until then the dashboard shows `-` in the Agent column.
+- Agents older than 1.1.0 (pre-release builds of 0.10) cannot update
+  themselves. The dashboard marks them `needs bootstrap`. Run the bootstrap
+  on those hosts once more.
+- A bootstrap re-run keeps the schedule of an installed agent unless the
+  token sets one.
+- The bootstrap warns when `/usr/local/sbin` is not owned by root alone, or
+  when `/etc/opk/providers` has no single row for the tracker's provider.
+  Self-update or the managed expiry stay off on that host until it is
+  fixed. The bootstrap changes nothing in either case.
+
+### Added
+- Auto-update agent `opkssh-agent`, installed by the bootstrap. It runs
+  daily from a systemd timer, or from cron on hosts without systemd. It asks
+  the tracker for the target version and installs it. It checks the result
+  and rolls back on failure. A rolled-back version is blocked on that host.
+  Commands: `opkssh-agent run`, `status`, `uninstall`.
+- Update policy in `[auto_update]`: `latest` (newest release at least
+  `min_release_age_days` old, never a downgrade), `pinned` (one version,
+  downgrades included) or `paused`. An invalid value counts as `paused`.
+- Per-host agent tokens (`opka_<id>.<secret>`). Every check-in returns a new
+  token. The tracker stores only SHA-256 hashes. The agent keeps the
+  previous token in `token.prev` and retries with it once, so a tracker
+  restored from a slightly older backup keeps working.
+- Bootstrap dialog: "Auto-update agent" (ask on the host, set up, none) and
+  "Daily check time".
+- Bootstrap menu: "Set up auto-update / change schedule", "Remove
+  auto-update" and "Uninstall opkssh completely". The full uninstall
+  archives the opkssh files to `/var/backups`, checks sshd before and after
+  the change and restores the files if sshd fails.
+- Dashboard: Agent column (`active`, `outdated`, `stale`, `revoked`, `-`)
+  with last seen and blocked versions in the tooltip, a Revoke button per
+  row and the policy badge in the header. New status badges `rolled_back`
+  and `uninstalled`.
+- Gotify notifications for `failed`, `rolled_back`, `stale`,
+  `new_release`, `agent_registered` and `agent_reregistered`, with a
+  cooldown per host and event and a cap of 20 messages per event and hour.
+  The token can come from `OPKSSH_GOTIFY_TOKEN`. A "Test notification"
+  button sits in the dashboard header.
+- Admin API `GET /api/agents` and `POST /api/agents/{id}/revoke`. Host API
+  under `/api/agent/*` for the bootstrap and the agent.
+- Rate limits for bootstrap token creation (`bootstrap.max_tokens_per_hour`,
+  now enforced) and for host requests per token.
+- `server/tools/check_migration.py` checks a copy of an existing
+  installation against this version.
+- `/health` reports the version and `last_write_error`.
+- `FORWARDED_ALLOW_IPS` sets the proxy addresses whose forwarded headers
+  are trusted.
+- An alias may hold up to 8 SSH `Host` patterns separated by spaces, for
+  example `app-logs logs`. `/ssh-config` writes them on one `Host` line.
+  Each pattern allows letters, digits, `.`, `_` and `-`, up to 64 characters.
+  Runs of spaces become one space, and a repeated pattern is written once.
+- The dashboard edit of IP or SSH user locks that field against agent
+  check-ins. Clearing the field and saving unlocks it.
+- Gotify event `update_summary`: one message that lists the opkssh version
+  changes hosts reported, grouped by version change. It is sent once no
+  change has come in for `notify.gotify.summary_quiet_minutes` (default 60),
+  at the latest `summary_max_delay_hours` (default 6) after the first
+  change. A nightly batch of updates becomes one message.
+- Managed provider expiry. Admins set the expiry of the tracker's provider
+  row in `/etc/opk/providers` globally, per group or per host in the
+  dashboard. The most specific level wins. Agents apply it in their nightly
+  run and keep owner and mode of the file. A failed check restores the
+  previous file. Settings live in `data/opk_settings.json`. Changes write
+  `expiry-setting` and `expiry` history events.
+- Dashboard: an `Expiry` header chip, an expiry select per group in Manage
+  Groups and an Expiry column. A click on a cell sets the host's value. The
+  cell shows `24h → 1week (pending)` until the agent applied the change.
+- Agent self-update with signature check. The image carries the agent
+  signed with the release key. Hosts verify the SHA-256, the signature
+  (`ssh-keygen -Y verify`), `bash -n`, the version line and a self-test
+  before they install it. A failed check after the install restores the
+  previous agent. Failed versions are blocked in
+  `/var/lib/opkssh-agent/failed_agent_versions`.
+- `[agent.self_update]` with `mode` (`on`, `canary`, `paused`) and
+  `canary_hosts`.
+- `opkssh-agent --self-test CONF_DIR`. `opkssh-agent status` shows the
+  provider expiry, the signer list, self-update support and blocked agent
+  versions.
+- Agent sub-labels in the dashboard: `update pending`, `held back`,
+  `update blocked`, `update deferred`, `self-update unsupported` and
+  `needs bootstrap`.
+- Gotify `failed` and `rolled_back` messages for failed provider expiry
+  changes and agent self-updates. A deferred self-update sends nothing.
+- `update_summary` lists successful agent self-updates in their own
+  section, for example `Agent 1.1.0 → 1.2.0: 40 hosts`.
+
+### Changed
+- `server/main.py` is split into modules (`settings`, `stores/`, `routes/`,
+  `ui/`, `bootstrap/`). The bootstrap script is a shell template with a
+  shared library `lib-opkssh.sh`.
+- The SSH config bar sits above the deployment list. Its download uses the
+  active group filter.
+- The "Failed" counter counts only `failed` and `rolled_back`.
+- The dashboard shows times in the browser's time zone. The tooltip adds
+  the UTC time.
+- Timestamps without a UTC offset, as 0.9 wrote them, are read as UTC.
+  If 0.9 ran with a non-UTC `TZ`, the times 0.9 set itself shift by that
+  offset: token usage, history events and report times without a client
+  timestamp. A host's report time is correct again after its next report.
+- The `# Generated:` header of `/ssh-config` and of the bootstrap script
+  shows UTC, for example `2026-01-01 12:05:09 UTC`. `/health` returns its
+  `timestamp` in UTC with an offset.
+- `/ssh-config` in hostname mode now lists hosts that reported no IP, with
+  the comment `# IP: none`. In IP mode these hosts get no `Host` block. The
+  config shows `# skipped <host>: no IP` in its place.
+- When two hosts share a `Host` pattern, `/ssh-config` keeps both blocks and
+  puts `# warning: duplicate Host pattern <name>` above the later one. ssh uses
+  the first matching block.
+- Deleting a host revokes its agent. A host with an active agent cannot be
+  renamed in the dashboard.
+- Startup and shutdown run in a FastAPI lifespan handler instead of the
+  deprecated `@app.on_event`. Background tasks are cancelled on shutdown.
+
+### Fixed
+- `update-ssh-config.sh` checks the HTTP status of `/ssh-config`. Before, an
+  error response such as HTTP 400 ended up in the managed section of
+  `~/.ssh/config`.
+- The deployment table fits on screens from 1470 px wide. The Agent and
+  Expiry cells use two lines, and long hostnames wrap at their dots. Before,
+  the Expiry and OS columns could sit hidden under the Actions column and
+  the agent label was cut off. A shade at the right edge marks hidden
+  columns on narrower screens.
+- The stylesheet URL carries a hash of its content. Browsers load the new
+  stylesheet after an upgrade instead of a cached old one.
+- Reports now write deployment history events. Before, the history stayed
+  empty.
+- The bootstrap's ERR trap was disabled before `main` ran, so failures were
+  never reported. An abort now reports `failed` with line and command.
+- The bootstrap installs the version it shows. Before, `install-linux.sh`
+  from `main` always installed the latest release.
+- The SSH config download ignored the group filter.
+- The "Failed" counter counted every status other than `success`.
+- The tracker writes its data files, sessions and `encryption.key` with mode
+  0600, also when it rewrites an existing file. Before, any local user could
+  read them on a host that bind-mounts the data directory.
+- Bootstrap tokens from 0.9 with timestamps without an offset no longer stop
+  the hourly token cleanup and token validation with a `TypeError`. A token
+  whose expiry does not parse counts as expired and is removed.
+- Hosts whose 0.9 alias contains several space-separated names are no longer
+  left out of `/ssh-config` after the upgrade.
+- A non-interactive bootstrap token without an SSH user no longer sets every
+  host's user to `root`. A host the tracker knows keeps its recorded user, in
+  the report and in the agent's `agent.conf`. A new host gets
+  `default_principal`. A recorded user that is not a valid login name is
+  replaced by `default_principal`, with a warning.
+- The interactive "SSH user" prompt defaults to the user recorded on the
+  tracker instead of `default_principal`.
+- opkssh-agent and the bootstrap no longer kill sshd on hosts with an active
+  `ssh.socket` or `sshd.socket` and `Accept=no`. OpenSSH 9.2 on
+  Debian 12 exits on a reload there. It cannot bind port 22, which systemd
+  holds. sshd is now restarted instead of reloaded. The socket and
+  open sessions stay.
+- After every sshd reload the agent and the bootstrap check that sshd still
+  runs. If it exited, they start it again and report an error only if it
+  stays down.
+- opkssh-agent and the bootstrap no longer break SSH logins on hosts where
+  `ssh.socket` (or `sshd.socket`) has `Accept=yes`, as on Debian 11 with the
+  socket enabled. There, systemd starts one sshd per connection. Restarting
+  `ssh.service` stopped the socket, and systemd then removed `/run/sshd`.
+  Every new login failed with "Missing privilege separation directory".
+  On these hosts the agent and the bootstrap now only run `sshd -t`, because
+  each new connection reads the new configuration. When sshd is down they
+  start the socket, never `ssh.service`.
+- A failed fresh install by the bootstrap is undone, also on SIGHUP, SIGINT
+  and SIGTERM. The report says "rolled back, opkssh is not installed" or
+  "rollback incomplete".
+
+### Security
+- Bootstrap scripts contain no admin credentials. They authenticate with a
+  scoped bootstrap token that allows only host requests. 0.9 bootstrap JWTs
+  are no longer accepted.
+- Agent tokens act only for their own hostname. Host tokens are refused on
+  admin routes, and admin credentials are refused on host routes. Tokens
+  never appear on a command line.
+- Downloads are hardened. The bootstrap and the agent check the SHA-256 of
+  the release binary against the GitHub digest. They run `install-linux.sh`
+  from the release tag instead of `main`. Digests and installer hashes are
+  pinned on first sight in `release_pins.json`. A release whose digest
+  changes later is not offered.
+- Host-reported values are validated before they reach the dashboard or an
+  SSH config. Dashboard output is HTML-escaped.
+- State-changing dashboard requests need the header
+  `X-Requested-With: opkssh-dashboard`. Cross-site requests are refused.
+- Bootstrap tokens in query strings are masked in the access log.
+- Agent files are signed with an SSH key that stays on the maintainer's
+  machine. Every host checks the signature against its own
+  `allowed_signers` before it installs an agent. A compromised tracker
+  cannot push its own agent this way. A bootstrap run still executes the
+  tracker's script as root.
+- The bootstrap does not replace an `allowed_signers` file that holds other
+  keys. It stops and explains the manual steps.
+
 ## [0.9.0] - 2026-06-01
 
 ### Added

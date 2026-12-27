@@ -161,13 +161,26 @@ if [[ -n "$TRACKER_USER" && -n "$TRACKER_PASS" ]]; then
     AUTH_OPTS="-u ${TRACKER_USER}:${TRACKER_PASS}"
 fi
 
-NEW_CONFIG=$(curl -s $AUTH_OPTS "${TRACKER_URL}/ssh-config?${QUERY_PARAMS}" \
+# The HTTP status goes on an extra last line, so an error response never
+# ends up in the SSH config.
+if ! RESPONSE=$(curl -s $AUTH_OPTS "${TRACKER_URL}/ssh-config?${QUERY_PARAMS}" \
     --connect-timeout 10 \
-    --max-time 30)
+    --max-time 30 \
+    -w '\n%{http_code}'); then
+    log_error "Tracker not reachable at $TRACKER_URL; $SSH_CONFIG_FILE was not changed"
+    exit 1
+fi
+HTTP_CODE="${RESPONSE##*$'\n'}"
+NEW_CONFIG="${RESPONSE%$'\n'*}"
 
 # Check for auth failure
-if [[ "$NEW_CONFIG" == *"Invalid credentials"* || "$NEW_CONFIG" == *"401"* ]]; then
+if [[ "$HTTP_CODE" == "401" || "$NEW_CONFIG" == *"Invalid credentials"* ]]; then
     log_error "Authentication failed - check --tracker-user and --tracker-pass"
+    exit 1
+fi
+if [[ "$HTTP_CODE" != "200" ]]; then
+    log_error "Tracker answered HTTP $HTTP_CODE: $NEW_CONFIG"
+    log_error "$SSH_CONFIG_FILE was not changed"
     exit 1
 fi
 
